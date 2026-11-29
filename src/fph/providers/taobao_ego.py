@@ -489,6 +489,20 @@ class TaobaoEgoProvider(AuctionProvider):
             if not stage_hint and isinstance(raw_payload, dict) and raw_payload.get("sellOff") is True:
                 stage_hint = "变卖"
 
+            initial_price = parse_price_yuan(raw.get("initialPrice"))
+            current_price = parse_price_yuan(raw.get("currentPrice"))
+            if (
+                bid_count is not None
+                and bid_count > 1
+                and initial_price is not None
+                and current_price is not None
+                and initial_price == current_price
+            ):
+                # Taobao's list JSON (#sf-item-list-data) overwrites initialPrice
+                # with currentPrice on ended/multi-bid items; avoid storing the
+                # transaction price as starting price until detail fetch.
+                initial_price = None
+
             items.append(
                 RawAuctionItem(
                     platform=self.platform,
@@ -499,8 +513,8 @@ class TaobaoEgoProvider(AuctionProvider):
                     city=region.city,
                     stage=normalize_stage(stage_hint, title),
                     status=normalize_status(raw_status, bid_count=bid_count),
-                    initial_price=parse_price_yuan(raw.get("initialPrice")),
-                    current_price=parse_price_yuan(raw.get("currentPrice")),
+                    initial_price=initial_price,
+                    current_price=current_price,
                     consult_price=parse_price_yuan(raw.get("consultPrice")),
                     deposit_price=parse_price_yuan(raw.get("depositPrice")),
                     bid_count=bid_count,

@@ -42,20 +42,16 @@ def prompt_user_for_auth(exc: AuthRequiredError, *, timeout_seconds: int = 900) 
         return False
 
     space = exc.task_space or "fph-auction-collector"
-    url_line = f"\n页面: {exc.url}" if exc.url else ""
     print(
-        f"\n[需要人机验证] {exc}\n"
-        f"请在 ego(lite) 右上角切入 Space `{space}` 完成验证/登录。{url_line}",
+        f"\n[需要人机验证] 请在 ego(lite) Space「{space}」完成登录或滑块验证。",
         flush=True,
     )
 
     if platform.system() == "Darwin" and shutil.which("osascript"):
         safe_msg = (
-            f"{exc}\n\n请在 ego(lite) 右上角切入 Space「{space}」手动完成滑块或登录验证。\n"
-            "完成后点击「已完成，继续采集」将原地重试当前页。"
+            f"请在 ego(lite) Space「{space}」完成登录或滑块验证，\n"
+            "完成后点击「已完成，继续采集」。"
         )
-        if exc.url:
-            safe_msg += f"\n\nURL: {exc.url}"
         escaped = safe_msg.replace("\\", "\\\\").replace('"', '\\"')
         script = (
             "beep\n"

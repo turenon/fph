@@ -651,6 +651,114 @@ class TaobaoEgoAndPipelineTest(unittest.TestCase):
                     "二拍",
                 )
 
+    def test_list_page_clears_bogus_initial_price_equal_to_current_on_multi_bid(self) -> None:
+        def fake_runner(_cmd, _script, _timeout):
+            payload = {
+                "authRequired": False,
+                "currentUrl": "https://sf.taobao.com/list/50025969__2.htm",
+                "pageTitle": "已结束",
+                "bodyText": "",
+                "extractor": "sf-item-list-data",
+                "totalPages": 1,
+                "hasNext": False,
+                "items": [
+                    {
+                        "id": "1057380852572",
+                        "title": "龙岩市新罗区双龙路15号16幢201住宅",
+                        "url": "//sf-item.taobao.com/sf_item/1057380852572.htm",
+                        "status": "done",
+                        "initialPrice": 698000,
+                        "currentPrice": 698000,
+                        "bidCount": 22,
+                    },
+                    {
+                        "id": "2001",
+                        "title": "福州市鼓楼区某小区1幢101住宅",
+                        "url": "//sf-item.taobao.com/sf_item/2001.htm",
+                        "status": "done",
+                        "initialPrice": 500000,
+                        "currentPrice": 500000,
+                        "bidCount": 1,
+                    },
+                    {
+                        "id": "2002",
+                        "title": "福州市鼓楼区某小区2幢202住宅",
+                        "url": "//sf-item.taobao.com/sf_item/2002.htm",
+                        "status": "done",
+                        "initialPrice": 400000,
+                        "currentPrice": 450000,
+                        "bidCount": 10,
+                    },
+                ],
+            }
+            return 0, f"{MARKER_START}{json.dumps(payload, ensure_ascii=False)}{MARKER_END}", ""
+
+        prov = TaobaoEgoProvider(ProviderConfig(), runner=fake_runner)
+        reg = RegionConfig(name="龙岩", province="福建", city="龙岩")
+        items = prov.fetch_list_page(reg, "2", 1).items
+        self.assertEqual(len(items), 3)
+        # Multi-bid item with initialPrice == currentPrice clears bogus initial_price
+        self.assertIsNone(items[0].initial_price)
+        self.assertEqual(items[0].current_price, 698000.0)
+        # Single-bid item legitimately has initial_price == current_price
+        self.assertEqual(items[1].initial_price, 500000.0)
+        self.assertEqual(items[1].current_price, 500000.0)
+        # Distinct initialPrice and currentPrice are preserved
+        self.assertEqual(items[2].initial_price, 400000.0)
+        self.assertEqual(items[2].current_price, 450000.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "cleanup.db"
+            with AuctionDB(db_path) as db:
+                # Seed an un-detailed bogus row and a detailed row directly
+                db.upsert_list_item(
+                    RawAuctionItem(
+                        platform="taobao",
+                        item_id="1057380852572",
+                        url="https://sf-item.taobao.com/sf_item/1057380852572.htm",
+                        title="龙岩市新罗区双龙路15号16幢201住宅",
+                        province="福建",
+                        city="龙岩",
+                        status="sold",
+                        initial_price=698000.0,
+                        current_price=698000.0,
+                        bid_count=22,
+                    )
+                )
+                # Re-upserting from list page must NOT overwrite an already-known initial_price
+                db.conn.execute(
+                    "UPDATE auction_rounds SET initial_price = 520000.0, detail_fetched_at = '2026-11-25 12:00:00' WHERE item_id = '1057380852572'"
+                )
+                db.conn.commit()
+                db.upsert_list_item(items[0])
+                row = db.conn.execute(
+                    "SELECT initial_price, current_price FROM auction_rounds WHERE item_id = '1057380852572'"
+                ).fetchone()
+                self.assertEqual(row["initial_price"], 520000.0)
+                self.assertEqual(row["current_price"], 698000.0)
+
+                # Insert another un-detailed bogus row and verify init_schema cleans it up
+                db.upsert_list_item(
+                    RawAuctionItem(
+                        platform="taobao",
+                        item_id="999999",
+                        url="https://sf-item.taobao.com/sf_item/999999.htm",
+                        title="福州市台江区某小区1幢101住宅",
+                        province="福建",
+                        city="福州",
+                        status="sold",
+                        initial_price=880000.0,
+                        current_price=880000.0,
+                        bid_count=15,
+                    )
+                )
+            with AuctionDB(db_path) as db2:
+                cleaned = db2.conn.execute(
+                    "SELECT initial_price, current_price FROM auction_rounds WHERE item_id = '999999'"
+                ).fetchone()
+                self.assertIsNone(cleaned["initial_price"])
+                self.assertEqual(cleaned["current_price"], 880000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -281,6 +281,20 @@ class AuctionDB:
                 self.conn.execute(
                     f"ALTER TABLE auction_rounds ADD COLUMN {col_name} {col_def}"
                 )
+        # Clear bogus initial_price copied from Taobao list JSON (where initialPrice == currentPrice
+        # despite multiple bids) when detail page has not been fetched yet.
+        self.conn.execute(
+            """
+            UPDATE auction_rounds
+            SET initial_price = NULL
+            WHERE platform = 'taobao'
+              AND detail_fetched_at IS NULL
+              AND bid_count > 1
+              AND initial_price IS NOT NULL
+              AND current_price IS NOT NULL
+              AND initial_price = current_price
+            """
+        )
         self.conn.commit()
 
     def close(self) -> None:

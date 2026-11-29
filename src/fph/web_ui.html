@@ -1421,12 +1421,12 @@
             <label for="btnStatusMulti">状态（多选）</label>
             <div class="multi-select" id="statusMulti">
               <button class="multi-select-btn" id="btnStatusMulti" type="button">
-                <span id="statusMultiText">全部状态</span>
+                <span id="statusMultiText">正在进行、即将开始</span>
                 <span class="multi-select-arrow">▼</span>
               </button>
               <div class="multi-select-menu" id="statusMultiMenu">
-                <label class="multi-select-opt"><input type="checkbox" value="ongoing" /> 正在进行</label>
-                <label class="multi-select-opt"><input type="checkbox" value="upcoming" /> 即将开始</label>
+                <label class="multi-select-opt"><input type="checkbox" value="ongoing" checked /> 正在进行</label>
+                <label class="multi-select-opt"><input type="checkbox" value="upcoming" checked /> 即将开始</label>
                 <label class="multi-select-opt"><input type="checkbox" value="sold" /> 已成交</label>
                 <label class="multi-select-opt"><input type="checkbox" value="failed" /> 已流拍</label>
                 <label class="multi-select-opt"><input type="checkbox" value="other" /> 撤回 / 其他</label>
@@ -1441,15 +1441,15 @@
             <label for="btnStageMulti">阶段（多选）</label>
             <div class="multi-select" id="stageMulti">
               <button class="multi-select-btn" id="btnStageMulti" type="button">
-                <span id="stageMultiText">全部阶段</span>
+                <span id="stageMultiText">排除变卖</span>
                 <span class="multi-select-arrow">▼</span>
               </button>
               <div class="multi-select-menu" id="stageMultiMenu">
-                <label class="multi-select-opt"><input type="checkbox" value="一拍" /> 一拍</label>
-                <label class="multi-select-opt"><input type="checkbox" value="二拍" /> 二拍</label>
+                <label class="multi-select-opt"><input type="checkbox" value="一拍" checked /> 一拍</label>
+                <label class="multi-select-opt"><input type="checkbox" value="二拍" checked /> 二拍</label>
                 <label class="multi-select-opt"><input type="checkbox" value="变卖" /> 变卖</label>
-                <label class="multi-select-opt"><input type="checkbox" value="重新拍卖" /> 重新拍卖</label>
-                <label class="multi-select-opt"><input type="checkbox" value="未知" /> 未知</label>
+                <label class="multi-select-opt"><input type="checkbox" value="重新拍卖" checked /> 重新拍卖</label>
+                <label class="multi-select-opt"><input type="checkbox" value="未知" checked /> 未知</label>
                 <div class="multi-select-actions">
                   <button type="button" id="btnStageExcludeSelloff">排除变卖</button>
                   <button type="button" id="btnStageClear">全部</button>
@@ -1612,15 +1612,15 @@
             <label for="btnBStageMulti">阶段（多选）</label>
             <div class="multi-select" id="bStageMulti">
               <button class="multi-select-btn" id="btnBStageMulti" type="button">
-                <span id="bStageMultiText">全部阶段</span>
+                <span id="bStageMultiText">排除变卖</span>
                 <span class="multi-select-arrow">▼</span>
               </button>
               <div class="multi-select-menu" id="bStageMultiMenu">
-                <label class="multi-select-opt"><input type="checkbox" value="一拍" /> 一拍</label>
-                <label class="multi-select-opt"><input type="checkbox" value="二拍" /> 二拍</label>
+                <label class="multi-select-opt"><input type="checkbox" value="一拍" checked /> 一拍</label>
+                <label class="multi-select-opt"><input type="checkbox" value="二拍" checked /> 二拍</label>
                 <label class="multi-select-opt"><input type="checkbox" value="变卖" /> 变卖</label>
-                <label class="multi-select-opt"><input type="checkbox" value="重新拍卖" /> 重新拍卖</label>
-                <label class="multi-select-opt"><input type="checkbox" value="未知" /> 未知</label>
+                <label class="multi-select-opt"><input type="checkbox" value="重新拍卖" checked /> 重新拍卖</label>
+                <label class="multi-select-opt"><input type="checkbox" value="未知" checked /> 未知</label>
                 <div class="multi-select-actions">
                   <button type="button" id="btnBStageExcludeSelloff">排除变卖</button>
                   <button type="button" id="btnBStageClear">全部</button>
@@ -2383,11 +2383,7 @@
             : "";
           detailLine = `<div style="font-size:12px;color:var(--text-muted);margin-top:2px;">正在抓取: ${escapeHtml(job.current_title)}${deferredNote}</div>`;
         } else if (job.status === "auth_required") {
-          const authUrl = safeHttpUrl(job.auth_url);
-          const urlPart = authUrl
-            ? ` <a href="${escapeHtml(authUrl)}" target="_blank" rel="noopener noreferrer">查看验证页</a>`
-            : "";
-          detailLine = `<div style="font-size:12px;margin-top:2px;">请在 <strong>ego(lite)</strong> 切入 Space <code>${escapeHtml(job.task_space || "fph-auction-collector")}</code> 手动完成验证，通过后系统将自动继续采集（也可点击右侧按钮立即继续）。${urlPart}</div>`;
+          detailLine = `<div style="font-size:12px;margin-top:2px;">请在 <strong>ego(lite)</strong> Space <code>${escapeHtml(job.task_space || "fph-auction-collector")}</code> 完成验证，通过后自动继续（或点击右侧按钮继续）。</div>`;
         } else if (job.errors && job.errors.length) {
           detailLine = `<div style="font-size:12px;color:var(--red);margin-top:2px;">异常记录: ${escapeHtml(job.errors[0])}</div>`;
         }
@@ -2958,40 +2954,50 @@
             filterCity: $("filterCity").value,
             filterType: $("filterType").value,
             statuses: getSelectedStages("#statusMultiMenu"),
+            stages: getSelectedStages("#stageMultiMenu"),
             filterRisk: $("filterRisk").value,
             filterSort: $("filterSort").value,
           };
           localStorage.setItem(PREF_STORAGE_KEY, JSON.stringify(prefs));
-        } catch (_) {}
+        } catch (_) { }
       }
 
       function restoreUiPrefs() {
         try {
           const raw = localStorage.getItem(PREF_STORAGE_KEY);
-          if (!raw) return;
-          const prefs = JSON.parse(raw);
-          if (prefs && typeof prefs === "object") {
-            ["filterPlatform", "filterType", "filterRisk", "filterSort"].forEach((id) => {
-              if (prefs[id] && $(id)) $(id).value = prefs[id];
-            });
-            let savedStatuses = Array.isArray(prefs.statuses) ? prefs.statuses : [];
-            if (!savedStatuses.length && prefs.filterStatus && prefs.filterStatus !== "all") {
-              if (prefs.filterStatus === "active") savedStatuses = ["ongoing", "upcoming"];
-              else if (["withdrawn", "suspended", "ended", "unknown"].includes(prefs.filterStatus)) savedStatuses = ["other"];
-              else savedStatuses = [prefs.filterStatus];
-            }
-            if (savedStatuses.length) {
-              const stSet = new Set(savedStatuses);
-              document.querySelectorAll('#statusMultiMenu input[type="checkbox"]').forEach((cb) => {
-                cb.checked = stSet.has(cb.value);
+          if (raw) {
+            const prefs = JSON.parse(raw);
+            if (prefs && typeof prefs === "object") {
+              ["filterPlatform", "filterType", "filterRisk", "filterSort"].forEach((id) => {
+                if (prefs[id] && $(id)) $(id).value = prefs[id];
               });
-              syncStageMultiUI("#statusMultiMenu", "statusMultiText", "全部状态", STATUS_OPT_LABELS);
-            }
-            if (prefs.activeTab && ["items", "bargains", "stats", "logs", "console"].includes(prefs.activeTab)) {
-              state.activeTab = prefs.activeTab;
+              let savedStatuses = Array.isArray(prefs.statuses) ? prefs.statuses : [];
+              if (!savedStatuses.length && prefs.filterStatus && prefs.filterStatus !== "all") {
+                if (prefs.filterStatus === "active") savedStatuses = ["ongoing", "upcoming"];
+                else if (["withdrawn", "suspended", "ended", "unknown"].includes(prefs.filterStatus)) savedStatuses = ["other"];
+                else savedStatuses = [prefs.filterStatus];
+              }
+              if (savedStatuses.length) {
+                const stSet = new Set(savedStatuses);
+                document.querySelectorAll('#statusMultiMenu input[type="checkbox"]').forEach((cb) => {
+                  cb.checked = stSet.has(cb.value);
+                });
+              }
+              if (Array.isArray(prefs.stages) && prefs.stages.length) {
+                const stageSet = new Set(prefs.stages);
+                document.querySelectorAll('#stageMultiMenu input[type="checkbox"]').forEach((cb) => {
+                  cb.checked = stageSet.has(cb.value);
+                });
+              }
+              if (prefs.activeTab && ["items", "bargains", "stats", "logs", "console"].includes(prefs.activeTab)) {
+                state.activeTab = prefs.activeTab;
+              }
             }
           }
-        } catch (_) {}
+        } catch (_) { }
+        syncStageMultiUI("#statusMultiMenu", "statusMultiText", "全部状态", STATUS_OPT_LABELS);
+        syncStageMultiUI("#stageMultiMenu", "stageMultiText");
+        syncStageMultiUI("#bStageMultiMenu", "bStageMultiText");
       }
 
       function updateTabIndicator() {
@@ -3389,11 +3395,11 @@
         });
         $("filterType").value = "all";
         document.querySelectorAll('#statusMultiMenu input[type="checkbox"]').forEach((cb) => {
-          cb.checked = false;
+          cb.checked = cb.value === "ongoing" || cb.value === "upcoming";
         });
         syncStageMultiUI("#statusMultiMenu", "statusMultiText", "全部状态", STATUS_OPT_LABELS);
         document.querySelectorAll('#stageMultiMenu input[type="checkbox"]').forEach((cb) => {
-          cb.checked = false;
+          cb.checked = cb.value !== "变卖";
         });
         syncStageMultiUI("#stageMultiMenu", "stageMultiText");
         $("filterRisk").value = "all";
@@ -3549,7 +3555,7 @@
         $("bMinArea").value = "";
         $("bMaxRisk").value = "medium";
         document.querySelectorAll('#bStageMultiMenu input[type="checkbox"]').forEach((cb) => {
-          cb.checked = false;
+          cb.checked = cb.value !== "变卖";
         });
         syncStageMultiUI("#bStageMultiMenu", "bStageMultiText");
         loadBargains();
