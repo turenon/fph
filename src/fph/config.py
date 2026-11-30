@@ -131,6 +131,7 @@ class ProviderConfig:
     lookback_days: int = 0
     enrich_statuses: list[str] = field(default_factory=list)
     enrich_districts: list[str] = field(default_factory=list)
+    auto_close_task_space: bool = True
     stop_on_known_ended_page: bool = True
     max_detail_attempts: int = 3
     max_refresh_attempts: int = 3
@@ -239,6 +240,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         lookback_days=_parse_int_option(provider_raw, "lookback_days", 0, min_value=0),
         enrich_statuses=normalize_statuses(provider_raw.get("enrich_statuses")),
         enrich_districts=normalize_districts(provider_raw.get("enrich_districts")),
+        auto_close_task_space=bool(provider_raw.get("auto_close_task_space", True)),
         stop_on_known_ended_page=bool(provider_raw.get("stop_on_known_ended_page", True)),
         max_detail_attempts=_parse_int_option(provider_raw, "max_detail_attempts", 3, min_value=1),
         max_refresh_attempts=_parse_int_option(provider_raw, "max_refresh_attempts", 3, min_value=1),

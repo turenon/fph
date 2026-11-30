@@ -22,8 +22,9 @@ from urllib.parse import parse_qs, urlsplit
 from fph.analytics import find_bargain_candidates, get_market_summary
 from fph.config import AppConfig
 from fph.db import AuctionDB, build_district_filter, escape_like, now_str
-from fph.pipeline import build_provider, build_providers, resolve_region_provider_name
+from fph.pipeline import build_provider, build_providers, close_providers, resolve_region_provider_name
 from fph.providers.base import AuctionProvider, AuthRequiredError, ProviderError
+from fph.providers.ego_runtime import EgoBrowserRunner
 
 logger = logging.getLogger(__name__)
 
@@ -686,123 +687,135 @@ class EnrichJobManager:
         deferred_items: list[dict[str, Any]] = []
         deferred_auth: dict[str, AuthRequiredError] = {}
 
-        while True:
-            resume_deferred_exc: AuthRequiredError | None = None
-            resume_deferred_platform = ""
-            with self._cond:
-                if self._job["job_id"] != job_id or self._job["status"] == "cancelled":
-                    return
-                if not self._pending:
-                    if deferred_items:
-                        self._pending.extend(deferred_items)
-                        deferred_items.clear()
-                        resume_deferred_platform = str(self._pending[0]["platform"])
-                        resume_deferred_exc = deferred_auth.pop(resume_deferred_platform, None)
-                        self._job["deferred_platforms"] = list(deferred_auth.keys())
-                    else:
-                        self._job["status"] = "completed"
-                        self._job["deferred_platforms"] = []
-                        self._job["current_round_id"] = None
-                        self._job["current_item_id"] = ""
-                        self._job["current_title"] = ""
-                        self._job["finished_at"] = now_str()
+        try:
+            while True:
+                resume_deferred_exc: AuthRequiredError | None = None
+                resume_deferred_platform = ""
+                with self._cond:
+                    if self._job["job_id"] != job_id or self._job["status"] == "cancelled":
                         return
-                item = self._pending[0]
-                self._job["current_round_id"] = item["round_id"]
-                self._job["current_item_id"] = item["item_id"]
-                self._job["current_title"] = item["title"]
+                    if not self._pending:
+                        if deferred_items:
+                            self._pending.extend(deferred_items)
+                            deferred_items.clear()
+                            resume_deferred_platform = str(self._pending[0]["platform"])
+                            resume_deferred_exc = deferred_auth.pop(resume_deferred_platform, None)
+                            self._job["deferred_platforms"] = list(deferred_auth.keys())
+                        else:
+                            self._job["status"] = "completed"
+                            self._job["deferred_platforms"] = []
+                            self._job["current_round_id"] = None
+                            self._job["current_item_id"] = ""
+                            self._job["current_title"] = ""
+                            self._job["finished_at"] = now_str()
+                            return
+                    item = self._pending[0]
+                    self._job["current_round_id"] = item["round_id"]
+                    self._job["current_item_id"] = item["item_id"]
+                    self._job["current_title"] = item["title"]
 
-            if resume_deferred_exc is not None:
+                if resume_deferred_exc is not None:
+                    try:
+                        deferred_prov = self._resolve_provider_for_platform(
+                            self._config, providers, resume_deferred_platform
+                        )
+                    except Exception:
+                        deferred_prov = None
+                    if not self._wait_for_auth_or_auto_resume(job_id, resume_deferred_exc, deferred_prov):
+                        return
+
+                if requests_made > 0:
+                    lo = max(0.0, self._config.provider.min_delay_seconds)
+                    hi = max(lo, self._config.provider.max_delay_seconds)
+                    if requests_made % 5 == 0:
+                        if hi > 0:
+                            self._sleep(random.uniform(max(hi, 8.0), max(hi + 4.0, 14.0)))
+                    elif hi > 0:
+                        self._sleep(random.uniform(lo, hi))
+                    with self._cond:
+                        if self._job["job_id"] != job_id or self._job["status"] == "cancelled":
+                            return
+
+                platform_name = str(item["platform"])
                 try:
-                    deferred_prov = self._resolve_provider_for_platform(
-                        self._config, providers, resume_deferred_platform
-                    )
-                except Exception:
-                    deferred_prov = None
-                if not self._wait_for_auth_or_auto_resume(job_id, resume_deferred_exc, deferred_prov):
-                    return
-
-            if requests_made > 0:
-                lo = max(0.0, self._config.provider.min_delay_seconds)
-                hi = max(lo, self._config.provider.max_delay_seconds)
-                if requests_made % 5 == 0:
-                    if hi > 0:
-                        self._sleep(random.uniform(max(hi, 8.0), max(hi + 4.0, 14.0)))
-                elif hi > 0:
-                    self._sleep(random.uniform(lo, hi))
-                with self._cond:
-                    if self._job["job_id"] != job_id or self._job["status"] == "cancelled":
-                        return
-
-            platform_name = str(item["platform"])
-            try:
-                prov = self._resolve_provider_for_platform(self._config, providers, platform_name)
-            except Exception as exc:
-                with self._cond:
-                    if self._job["job_id"] == job_id and self._pending and self._pending[0]["round_id"] == item["round_id"]:
-                        self._pending.pop(0)
-                        self._job["failed"] += 1
-                        self._job["processed"] += 1
-                        if len(self._job["errors"]) < 20:
-                            self._job["errors"].append(f"{item['item_id']}: {exc}")
-                continue
-
-            requests_made += 1
-            try:
-                detail = prov.fetch_detail(item["item_id"], item["url"])
-                with AuctionDB(self._config.storage.db_path) as db:
-                    db.apply_detail(detail)
-                with self._cond:
-                    if self._job["job_id"] == job_id and self._pending and self._pending[0]["round_id"] == item["round_id"]:
-                        self._pending.pop(0)
-                        self._job["succeeded"] += 1
-                        self._job["processed"] += 1
-            except AuthRequiredError as exc:
-                deferred_now = False
-                with self._cond:
-                    if self._job["job_id"] != job_id or self._job["status"] == "cancelled":
-                        return
-                    has_other_platform = any(
-                        str(it["platform"]) != platform_name for it in self._pending
-                    )
-                    if has_other_platform:
-                        remaining_other: list[dict[str, Any]] = []
-                        for it in self._pending:
-                            if str(it["platform"]) == platform_name:
-                                deferred_items.append(it)
-                            else:
-                                remaining_other.append(it)
-                        self._pending = remaining_other
-                        deferred_auth[platform_name] = exc
-                        self._job["deferred_platforms"] = list(dict.fromkeys(deferred_auth.keys()))
-                        deferred_now = True
-                if deferred_now:
+                    prov = self._resolve_provider_for_platform(self._config, providers, platform_name)
+                except Exception as exc:
+                    with self._cond:
+                        if self._job["job_id"] == job_id and self._pending and self._pending[0]["round_id"] == item["round_id"]:
+                            self._pending.pop(0)
+                            self._job["failed"] += 1
+                            self._job["processed"] += 1
+                            if len(self._job["errors"]) < 20:
+                                self._job["errors"].append(f"{item['item_id']}: {exc}")
                     continue
-                if not self._wait_for_auth_or_auto_resume(job_id, exc, prov):
-                    return
-            except ProviderError as exc:
-                logger.warning("Web 批量补抓详情失败 platform=%s item_id=%s: %s", platform_name, item["item_id"], exc)
+
+                requests_made += 1
                 try:
+                    detail = prov.fetch_detail(item["item_id"], item["url"])
                     with AuctionDB(self._config.storage.db_path) as db:
-                        db.record_detail_attempt(platform_name, item["item_id"])
-                except Exception:
-                    pass
-                with self._cond:
-                    if self._job["job_id"] == job_id and self._pending and self._pending[0]["round_id"] == item["round_id"]:
-                        self._pending.pop(0)
-                        self._job["failed"] += 1
-                        self._job["processed"] += 1
-                        if len(self._job["errors"]) < 20:
-                            self._job["errors"].append(f"{item['item_id']}: {exc}")
-            except Exception as exc:
-                logger.exception("Web 批量补抓详情发生未预期异常 platform=%s item_id=%s", platform_name, item["item_id"])
-                with self._cond:
-                    if self._job["job_id"] == job_id and self._pending and self._pending[0]["round_id"] == item["round_id"]:
-                        self._pending.pop(0)
-                        self._job["failed"] += 1
-                        self._job["processed"] += 1
-                        if len(self._job["errors"]) < 20:
-                            self._job["errors"].append(f"{item['item_id']}: {exc}")
+                        db.apply_detail(detail)
+                    with self._cond:
+                        if self._job["job_id"] == job_id and self._pending and self._pending[0]["round_id"] == item["round_id"]:
+                            self._pending.pop(0)
+                            self._job["succeeded"] += 1
+                            self._job["processed"] += 1
+                except AuthRequiredError as exc:
+                    deferred_now = False
+                    with self._cond:
+                        if self._job["job_id"] != job_id or self._job["status"] == "cancelled":
+                            return
+                        has_other_platform = any(
+                            str(it["platform"]) != platform_name for it in self._pending
+                        )
+                        if has_other_platform:
+                            remaining_other: list[dict[str, Any]] = []
+                            for it in self._pending:
+                                if str(it["platform"]) == platform_name:
+                                    deferred_items.append(it)
+                                else:
+                                    remaining_other.append(it)
+                            self._pending = remaining_other
+                            deferred_auth[platform_name] = exc
+                            self._job["deferred_platforms"] = list(dict.fromkeys(deferred_auth.keys()))
+                            deferred_now = True
+                    if deferred_now:
+                        continue
+                    if not self._wait_for_auth_or_auto_resume(job_id, exc, prov):
+                        return
+                except ProviderError as exc:
+                    logger.warning("Web 批量补抓详情失败 platform=%s item_id=%s: %s", platform_name, item["item_id"], exc)
+                    try:
+                        with AuctionDB(self._config.storage.db_path) as db:
+                            db.record_detail_attempt(platform_name, item["item_id"])
+                    except Exception:
+                        pass
+                    with self._cond:
+                        if self._job["job_id"] == job_id and self._pending and self._pending[0]["round_id"] == item["round_id"]:
+                            self._pending.pop(0)
+                            self._job["failed"] += 1
+                            self._job["processed"] += 1
+                            if len(self._job["errors"]) < 20:
+                                self._job["errors"].append(f"{item['item_id']}: {exc}")
+                except Exception as exc:
+                    logger.exception("Web 批量补抓详情发生未预期异常 platform=%s item_id=%s", platform_name, item["item_id"])
+                    with self._cond:
+                        if self._job["job_id"] == job_id and self._pending and self._pending[0]["round_id"] == item["round_id"]:
+                            self._pending.pop(0)
+                            self._job["failed"] += 1
+                            self._job["processed"] += 1
+                            if len(self._job["errors"]) < 20:
+                                self._job["errors"].append(f"{item['item_id']}: {exc}")
+        finally:
+            should_close = False
+            with self._cond:
+                if (
+                    self._job["job_id"] == job_id
+                    and self._job["status"] in {"completed", "cancelled"}
+                    and requests_made > 0
+                ):
+                    should_close = True
+            if should_close:
+                close_providers(providers.values(), config=self._config)
 
 
 def _default_process_factory(cmd: list[str], env: dict[str, str]) -> subprocess.Popen[str]:
@@ -1042,10 +1055,12 @@ class CliJobManager:
                         self._append_log_locked(f"[任务结束，退出码 {exit_code}]")
 
     def stop(self) -> dict[str, Any]:
+        action = ""
         with self._lock:
             proc = self._proc
             if proc is None or self._job["status"] != "running":
                 return self._snapshot_locked(since=0)
+            action = str(self._job.get("action") or "")
             self._stop_requested = True
             self._append_log_locked("[正在停止任务...]")
         try:
@@ -1056,6 +1071,15 @@ class CliJobManager:
                 proc.kill()
             except Exception:
                 pass
+        if (
+            action in _BROWSER_CONSOLE_ACTIONS
+            and self._config.provider.auto_close_task_space
+            and self._process_factory is _default_process_factory
+        ):
+            threading.Thread(
+                target=lambda: EgoBrowserRunner(self._config.provider).close_task_space(),
+                daemon=True,
+            ).start()
         with self._lock:
             return self._snapshot_locked(since=0)
 

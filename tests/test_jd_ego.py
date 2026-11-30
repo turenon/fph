@@ -467,6 +467,60 @@ class JdEgoAndMultiPlatformTest(unittest.TestCase):
         self.assertIn("标的物所在地", captured[0])
         self.assertIn("标的物详情描述", captured[0])
 
+    def test_close_task_space_finishes_agent_space_and_respects_config(self) -> None:
+        from fph.config import AppConfig, ProviderConfig
+        from fph.pipeline import close_providers
+        from fph.providers.ego_runtime import EgoBrowserRunner
+
+        scripts: list[str] = []
+
+        def _make_cmd_runner(payload: dict, tag: str | None = None, sink: list[str] | None = None):
+            def _runner(cmd: list[str], stdin_text: str, timeout: int) -> tuple[int, str, str]:
+                scripts.append(stdin_text)
+                if sink is not None and tag is not None:
+                    sink.append(tag)
+                return 0, f"{MARKER_START}{json.dumps(payload, ensure_ascii=False)}{MARKER_END}", ""
+
+            return _runner
+
+        # 1. auto_close_task_space=False skips calling ego-browser
+        disabled_runner = EgoBrowserRunner(
+            ProviderConfig(task_space="fph-auction-collector", auto_close_task_space=False),
+            runner=_make_cmd_runner({"closed": True}),
+        )
+        self.assertFalse(disabled_runner.close_task_space())
+        self.assertEqual(scripts, [])
+
+        # 2. auto_close_task_space=True runs finish({ keep: [] }) and protects user_owned spaces
+        enabled_runner = EgoBrowserRunner(
+            ProviderConfig(task_space="fph-auction-collector", auto_close_task_space=True),
+            runner=_make_cmd_runner({"closed": True}),
+        )
+        self.assertTrue(enabled_runner.close_task_space())
+        self.assertEqual(len(scripts), 1)
+        self.assertIn("task.finish({ keep: [] })", scripts[0])
+        self.assertIn('existing.ownership === "user"', scripts[0])
+
+        user_owned_runner = EgoBrowserRunner(
+            ProviderConfig(task_space="fph-auction-collector", auto_close_task_space=True),
+            runner=_make_cmd_runner({"closed": False, "reason": "user_owned"}),
+        )
+        self.assertFalse(user_owned_runner.close_task_space())
+
+        # 3. close_providers deduplicates shared task_space across TaobaoEgoProvider and JdEgoProvider
+        shared_cfg = ProviderConfig(task_space="shared-space", auto_close_task_space=True)
+        close_calls: list[str] = []
+        tb_prov = TaobaoEgoProvider(shared_cfg, runner=_make_cmd_runner({"closed": True}, "tb", close_calls))
+        jd_prov = JdEgoProvider(shared_cfg, runner=_make_cmd_runner({"closed": True}, "jd", close_calls))
+        close_providers([tb_prov, jd_prov], config=AppConfig(provider=shared_cfg))
+        self.assertEqual(close_calls, ["tb"])
+
+        # AppConfig.provider.auto_close_task_space=False disables close_providers globally
+        close_calls.clear()
+        off_app_cfg = AppConfig(provider=ProviderConfig(task_space="shared-space", auto_close_task_space=False))
+        close_providers([tb_prov, jd_prov], config=off_app_cfg)
+        self.assertEqual(close_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,8 @@ name = "taobao_ego"
 ego_browser_cmd = "ego-browser"
 # ego(lite) 独立 Task Space 名称（后台静默运行，不抢占日常浏览标签页）
 task_space = "fph-auction-collector"
+# 采集任务正常完成或取消后自动关闭后台专用 Task Space（不影响其他窗口与登录态；遇人机验证或异常时自动保留）
+auto_close_task_space = true
 # 单次脚本超时（秒）
 timeout_seconds = 90
 # 页面导航等待超时（秒）

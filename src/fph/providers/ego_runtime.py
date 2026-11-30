@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import subprocess
 from typing import Any, Callable
 
 from fph.config import ProviderConfig
 from fph.providers.base import AuthRequiredError, ProviderError
+
+logger = logging.getLogger(__name__)
 
 MARKER_START = "__FPH_JSON_START__"
 MARKER_END = "__FPH_JSON_END__"
@@ -180,4 +183,47 @@ run().catch((err) => {{
             payload = self.run_script(script)
             return bool(payload.get("cleared"))
         except Exception:
+            return False
+
+    def close_task_space(self) -> bool:
+        """Close the dedicated background ego(lite) Task Space without touching user tabs/windows."""
+        if not getattr(self.config, "auto_close_task_space", True):
+            return False
+        cfg_json = json.dumps(
+            {
+                "taskSpace": self.config.task_space,
+                "markerStart": MARKER_START,
+                "markerEnd": MARKER_END,
+            },
+            ensure_ascii=False,
+        )
+        script = f"""
+const CFG = {cfg_json};
+
+async function run() {{
+  const existing = (await listTaskSpaces()).find((s) => s.name === CFG.taskSpace);
+  if (!existing) {{
+    console.log(CFG.markerStart + JSON.stringify({{ closed: false, reason: "not_found" }}) + CFG.markerEnd);
+    return;
+  }}
+  if (existing.ownership === "user") {{
+    console.log(CFG.markerStart + JSON.stringify({{ closed: false, reason: "user_owned" }}) + CFG.markerEnd);
+    return;
+  }}
+  const task = existing.ownership === "agentDelegatedToUser"
+    ? await takeOverTaskSpace(existing.id)
+    : await taskSpace(existing.id);
+  await task.finish({{ keep: [] }});
+  console.log(CFG.markerStart + JSON.stringify({{ closed: true }}) + CFG.markerEnd);
+}}
+
+run().catch((err) => {{
+  console.log(CFG.markerStart + JSON.stringify({{ closed: false, closeError: String(err && err.stack ? err.stack : err) }}) + CFG.markerEnd);
+}});
+""".strip()
+        try:
+            payload = self.run_script(script)
+            return bool(payload.get("closed"))
+        except Exception as exc:
+            logger.warning("关闭后台 Task Space 失败: %s", exc)
             return False

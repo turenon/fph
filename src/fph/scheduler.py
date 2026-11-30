@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from fph.config import AppConfig
 from fph.db import AuctionDB
-from fph.pipeline import SyncPipeline, build_providers
+from fph.pipeline import SyncPipeline, build_providers, close_providers
 
 logger = logging.getLogger(__name__)
 CN_TZ = timezone(timedelta(hours=8))
@@ -51,6 +51,8 @@ def run_scheduler(config: AppConfig, *, run_immediately: bool = True) -> None:
                                 s.ended_refreshed,
                                 s.message,
                             )
+                        if all(s.status == "success" for s in summaries):
+                            close_providers(providers.values(), config=config)
                 except Exception:
                     logger.exception("本轮定时采集执行异常，将在下个周期继续重试")
             first = False

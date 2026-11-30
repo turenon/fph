@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Callable, TypeVar
 
@@ -776,3 +776,31 @@ class SyncPipeline:
                     blocked_providers.add(drv.platform)
 
         return summaries
+
+
+def close_providers(providers: Iterable[Any], *, config: AppConfig | None = None) -> None:
+    """Close provider browser task spaces once per shared task_space when enabled."""
+    if config is not None and not getattr(config.provider, "auto_close_task_space", True):
+        return
+    seen_spaces: set[str] = set()
+    seen_ids: set[int] = set()
+    for prov in providers:
+        if prov is None:
+            continue
+        prov_cfg = getattr(prov, "config", None)
+        space = getattr(prov_cfg, "task_space", None)
+        if isinstance(space, str) and space:
+            if space in seen_spaces:
+                continue
+            seen_spaces.add(space)
+        else:
+            obj_id = id(prov)
+            if obj_id in seen_ids:
+                continue
+            seen_ids.add(obj_id)
+        close_fn = getattr(prov, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception as exc:
+                logger.warning("关闭采集驱动失败 (%s): %s", type(prov).__name__, exc)

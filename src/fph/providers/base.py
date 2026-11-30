@@ -59,3 +59,7 @@ class AuctionProvider(ABC):
     @abstractmethod
     def fetch_detail(self, item_id: str, url: str) -> RawAuctionDetail:
         """Fetch detail & announcement content for a single auction item."""
+
+    def close(self) -> None:
+        """Release any dedicated browser task space created by this provider."""
+        return None

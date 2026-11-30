@@ -22,6 +22,7 @@ from fph.pipeline import (
     _cutoff_datetime_str,
     build_provider,
     build_providers,
+    close_providers,
     normalize_provider_name,
     prompt_user_for_auth,
     resolve_region_provider_name,
@@ -243,6 +244,8 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             print(f"  提示: {s.message}")
         if s.status != "success":
             exit_code = 2
+    if exit_code == 0:
+        close_providers(providers.values(), config=cfg)
     return exit_code
 
 
@@ -279,6 +282,7 @@ def _cmd_enrich(args: argparse.Namespace) -> int:
         if auth_err:
             print(f"中断提示: {auth_err}")
             return 2
+    close_providers(providers.values(), config=cfg)
     return 0
 
 

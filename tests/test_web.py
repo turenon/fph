@@ -337,6 +337,10 @@ class WebDashboardTest(unittest.TestCase):
             def __init__(self) -> None:
                 self.calls: list[str] = []
                 self.fail_auth_once = True
+                self.close_calls = 0
+
+            def close(self) -> None:
+                self.close_calls += 1
 
             def check_ready(self) -> tuple[bool, str]:
                 return True, "ok"
@@ -408,6 +412,7 @@ class WebDashboardTest(unittest.TestCase):
                 time.sleep(0.05)
             self.assertEqual(st["status"], "auth_required")
             self.assertEqual(st["current_item_id"], "w_202_r2")
+            self.assertEqual(stub.close_calls, 0)
 
             # Starting another job while paused returns 409 conflict
             c_conf, _ = _req("POST", "/api/enrich", {"round_ids": [self.r2_id], "force": True})
@@ -425,6 +430,11 @@ class WebDashboardTest(unittest.TestCase):
             self.assertEqual(st["succeeded"], 1)
             self.assertEqual(st["skipped"], 1)
             self.assertEqual(stub.calls, ["w_202_r2", "w_202_r2"])
+            for _ in range(40):
+                if stub.close_calls >= 1:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(stub.close_calls, 1)
 
             # 4. Force re-enrich already-enriched item works
             c_force, snap_f = _req("POST", "/api/enrich", {"round_ids": [self.r2_id], "force": True})
@@ -436,6 +446,33 @@ class WebDashboardTest(unittest.TestCase):
                 time.sleep(0.05)
             self.assertEqual(st["succeeded"], 1)
             self.assertEqual(st["skipped"], 0)
+            for _ in range(40):
+                if stub.close_calls >= 2:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(stub.close_calls, 2)
+
+            # 5. Cancelling an auth_required job after making requests closes task space
+            stub.fail_auth_once = True
+            c_cancel_job, _ = _req("POST", "/api/enrich", {"round_ids": [r_un], "force": True})
+            self.assertEqual(c_cancel_job, 202)
+            for _ in range(40):
+                _, st = _req("GET", "/api/enrich/status")
+                if st["status"] == "auth_required":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(st["status"], "auth_required")
+            self.assertEqual(stub.close_calls, 2)
+
+            c_cancel, _ = _req("POST", "/api/enrich/cancel", {})
+            self.assertEqual(c_cancel, 200)
+            for _ in range(40):
+                _, st = _req("GET", "/api/enrich/status")
+                if st["status"] == "cancelled" and stub.close_calls >= 3:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(st["status"], "cancelled")
+            self.assertEqual(stub.close_calls, 3)
         finally:
             server.shutdown()
             server.server_close()
@@ -751,9 +788,13 @@ class WebDashboardTest(unittest.TestCase):
             def __init__(self) -> None:
                 self.cleared = False
                 self.probe_calls = 0
+                self.close_calls = 0
 
             def check_ready(self) -> tuple[bool, str]:
                 return True, "ok"
+
+            def close(self) -> None:
+                self.close_calls += 1
 
             def check_auth_cleared(self) -> bool:
                 self.probe_calls += 1
@@ -777,8 +818,14 @@ class WebDashboardTest(unittest.TestCase):
         class _JdOkStub:
             platform = "jd"
 
+            def __init__(self) -> None:
+                self.close_calls = 0
+
             def check_ready(self) -> tuple[bool, str]:
                 return True, "ok"
+
+            def close(self) -> None:
+                self.close_calls += 1
 
             def fetch_detail(self, item_id: str, url: str) -> RawAuctionDetail:
                 call_order.append(f"jd:{item_id}")
@@ -834,6 +881,12 @@ class WebDashboardTest(unittest.TestCase):
             self.assertGreaterEqual(tb_stub.probe_calls, 2)
             # Taobao auth deferred -> JD ran before Taobao retried
             self.assertEqual(call_order, ["taobao:w_202_r2", "jd:w_404_jd", "taobao:w_202_r2"])
+            for _ in range(40):
+                if tb_stub.close_calls >= 1 and jd_stub.close_calls >= 1:
+                    break
+                time.sleep(0.02)
+            self.assertGreaterEqual(tb_stub.close_calls, 1)
+            self.assertGreaterEqual(jd_stub.close_calls, 1)
         finally:
             server.enrich_manager.cancel()
             server.shutdown()

@@ -599,6 +599,76 @@ status_scopes = ["ended"]
                 self.assertEqual(cp["next_page"], 5)
                 self.assertEqual(cp["backfill_completed"], 0)
 
+    def test_cli_sync_and_enrich_close_providers_on_success_only(self) -> None:
+        from fph.providers.base import AuthRequiredError, PageResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "cli_close.db"
+            cfg_path = tmp_path / "config.toml"
+            cfg_path.write_text(
+                "\n".join(
+                    [
+                        "[storage]",
+                        f'db_path = "{db_path.as_posix()}"',
+                        "",
+                        "[provider]",
+                        'platforms = ["taobao"]',
+                        "auto_close_task_space = true",
+                        "",
+                        "[[regions]]",
+                        'name = "福州市-住宅"',
+                        'province = "福建"',
+                        'city = "福州"',
+                        'location_code = "350100"',
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            class _FakeProvider:
+                platform = "taobao"
+
+                def __init__(self) -> None:
+                    self.raise_auth = False
+                    self.close_calls = 0
+
+                def expand_status_queries(self, scope: str):
+                    return [("ended", "2")]
+
+                def fetch_list_page(self, region, *, status_scope: str = "", page: int = 1):
+                    if self.raise_auth:
+                        raise AuthRequiredError("need login", task_space="fph-auction-collector")
+                    return PageResult(items=[], page=page, total_pages=1, has_next=False)
+
+                def close(self) -> None:
+                    self.close_calls += 1
+
+            ok_prov = _FakeProvider()
+            with patch("fph.cli.build_providers", return_value={"taobao_ego": ok_prov}):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    rc = main(["-c", str(cfg_path), "sync", "--no-enrich", "--no-refresh-ended"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(ok_prov.close_calls, 1)
+
+            auth_prov = _FakeProvider()
+            auth_prov.raise_auth = True
+            with patch("fph.cli.build_providers", return_value={"taobao_ego": auth_prov}):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    rc_auth = main(["-c", str(cfg_path), "sync", "--no-enrich", "--no-refresh-ended"])
+            self.assertEqual(rc_auth, 2)
+            self.assertEqual(auth_prov.close_calls, 0)
+
+            enrich_ok_prov = _FakeProvider()
+            with patch("fph.cli.build_providers", return_value={"taobao_ego": enrich_ok_prov}):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    rc_enrich = main(["-c", str(cfg_path), "enrich", "--limit", "5"])
+            self.assertEqual(rc_enrich, 0)
+            self.assertEqual(enrich_ok_prov.close_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
