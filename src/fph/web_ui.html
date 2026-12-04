@@ -1266,6 +1266,123 @@
       user-select: none;
     }
 
+    .tab-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 18px;
+      height: 18px;
+      padding: 0 6px;
+      margin-left: 6px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      background: var(--amber-bg);
+      color: var(--amber);
+      border: 1px solid var(--amber-border);
+      line-height: 1;
+    }
+
+    .btn-watch {
+      white-space: nowrap;
+      gap: 4px;
+    }
+
+    .btn-watch.is-watched {
+      background: var(--amber-bg);
+      color: var(--amber);
+      border-color: var(--amber-border);
+    }
+
+    .btn-watch.is-watched:hover:not(:disabled) {
+      filter: brightness(0.96);
+    }
+
+    .watch-note-preview {
+      margin-top: 4px;
+      font-size: 12px;
+      color: var(--text-muted);
+      background: var(--surface-muted);
+      border-left: 3px solid var(--amber-border);
+      padding: 4px 8px;
+      border-radius: 0 6px 6px 0;
+      max-width: 420px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .target-diff-ok {
+      display: inline-block;
+      margin-top: 2px;
+      font-size: 11px;
+      color: var(--green);
+      font-weight: 600;
+    }
+
+    .target-diff-over {
+      display: inline-block;
+      margin-top: 2px;
+      font-size: 11px;
+      color: var(--red);
+      font-weight: 600;
+    }
+
+    .watch-card {
+      background: var(--surface-muted);
+      border: 1px solid var(--amber-border);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      margin-bottom: 14px;
+    }
+
+    .watch-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+
+    .watch-form-grid {
+      display: grid;
+      grid-template-columns: 180px 1fr;
+      gap: 10px;
+      align-items: start;
+    }
+
+    .watch-field label {
+      display: block;
+      font-size: 12px;
+      color: var(--text-subtle);
+      margin-bottom: 4px;
+    }
+
+    .watch-field input,
+    .watch-field textarea {
+      width: 100%;
+      box-sizing: border-box;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 7px 9px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+
+    .watch-field textarea {
+      min-height: 58px;
+      resize: vertical;
+    }
+
+    @media (max-width: 720px) {
+      .watch-form-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
     @media (prefers-reduced-motion: reduce) {
 
       *,
@@ -1361,6 +1478,7 @@
 
     <nav class="tabs-bar" role="tablist">
       <button class="tab-btn active" data-tab="items" type="button">房源列表</button>
+      <button class="tab-btn" data-tab="watchlist" type="button">关注房源<span class="tab-badge" id="watchTabBadge" style="display:none;">0</span></button>
       <button class="tab-btn" data-tab="bargains" type="button">捡漏候选</button>
       <button class="tab-btn" data-tab="stats" type="button">区域行情</button>
       <button class="tab-btn" data-tab="logs" type="button">采集日志</button>
@@ -1480,6 +1598,7 @@
             </select>
           </div>
           <label class="check-label"><input type="checkbox" id="filterFullShare" /> 仅全产权</label>
+          <label class="check-label"><input type="checkbox" id="filterWatchedOnly" /> 仅看已关注</label>
           <div class="filter-group">
             <label for="filterDetailState">详情</label>
             <select id="filterDetailState">
@@ -1558,6 +1677,101 @@
             <span class="num" id="pageIndicator">1 / 1</span>
             <button class="btn btn-sm" id="btnNextPage" type="button">下一页</button>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab: Watchlist -->
+    <section class="tab-panel" id="tab-watchlist">
+      <div class="card">
+        <div class="filter-bar">
+          <div class="filter-group">
+            <input type="text" id="wFilterQ" placeholder="搜标题 / 小区 / 备注 / ID" style="width: 220px;" />
+          </div>
+          <div class="filter-group">
+            <label for="wFilterCity">城市</label>
+            <select id="wFilterCity">
+              <option value="">全部城市</option>
+            </select>
+          </div>
+          <div class="filter-group">
+            <label for="wFilterStatus">状态</label>
+            <select id="wFilterStatus">
+              <option value="all">全部状态</option>
+              <option value="active">在拍 + 预告</option>
+              <option value="ongoing">正在进行</option>
+              <option value="upcoming">即将开始</option>
+              <option value="sold">已成交</option>
+              <option value="failed">已流拍</option>
+              <option value="other">撤回 / 其他</option>
+            </select>
+          </div>
+          <div class="filter-group">
+            <label for="wFilterSort">排序</label>
+            <select id="wFilterSort">
+              <option value="watched_desc">最近关注 ↓</option>
+              <option value="end_time_asc">结拍时间 ↑</option>
+              <option value="end_time_desc">结拍时间 ↓</option>
+              <option value="price_asc">价格从低到高</option>
+              <option value="price_desc">价格从高到低</option>
+              <option value="discount_asc">折扣最低优先</option>
+            </select>
+          </div>
+          <button class="btn" id="btnResetWatchlist" type="button">重置</button>
+          <button class="btn btn-primary" id="btnWatchEnrichAll" type="button"
+            title="强制重新采集当前关注房源最新轮次的出价、状态与公告（单次最多 30 套）">一键刷新关注详情</button>
+        </div>
+
+        <div class="batch-bar" id="watchBatchBar">
+          <div class="batch-bar-inner">
+            <div class="batch-bar-left">
+              <span id="watchBatchCountText">已选 <strong>0</strong> 套关注房源</span>
+            </div>
+            <div class="batch-bar-right">
+              <button class="btn btn-sm" id="btnWatchClearSel" type="button" disabled>取消选择</button>
+              <button class="btn btn-sm btn-primary" id="btnWatchEnrichSelected" type="button" disabled>刷新选中详情</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="enrich-banner" id="watchEnrichBanner">
+          <div class="enrich-banner-top">
+            <div id="watchEnrichBannerInfo"></div>
+            <div id="watchEnrichBannerActions" style="display:flex;gap:8px;flex-wrap:wrap;"></div>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="watchEnrichProgressFill" style="width:0%"></div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:36px;"><input type="checkbox" id="chkWatchSelectAll" title="全选当前关注列表" /></th>
+                <th>房产标的 / 个人备注</th>
+                <th>最新阶段 / 轮次</th>
+                <th>状态</th>
+                <th title="优先显示当前价/成交价，未出价时显示起拍价">当前/起拍价</th>
+                <th>心理最高价</th>
+                <th title="当前/起拍价 ÷ 评估价">折扣</th>
+                <th>面积 / 单价</th>
+                <th>风险</th>
+                <th>结拍 / 关注时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="watchlistBody">
+              <tr>
+                <td colspan="11" class="empty-state">加载中...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="table-footer">
+          <div id="watchlistSummary">共 0 套关注房源</div>
+          <div style="font-size:12px;color:var(--text-subtle);">按房产维度跨轮次追踪，流拍进入二拍/变卖自动延续关注且免受过期清理</div>
         </div>
       </div>
     </section>
@@ -1875,6 +2089,7 @@
           <div id="drawerBadges" class="item-sub"></div>
         </div>
         <div style="display:flex;gap:8px;flex-shrink:0;">
+          <button class="btn btn-sm btn-watch" id="btnDrawerWatch" type="button" style="display:none;">☆ 关注</button>
           <button class="btn btn-sm" id="btnDrawerReenrich" type="button" style="display:none;">重抓详情</button>
           <a class="btn btn-sm btn-primary" id="drawerExternalLink" href="#" target="_blank" rel="noopener noreferrer"
             style="display:none;">打开原页</a>
@@ -1893,6 +2108,26 @@
       <div class="confirm-actions">
         <button class="btn" id="btnConfirmCancel" type="button">取消</button>
         <button class="btn btn-danger" id="btnConfirmOk" type="button">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Watch Edit Modal -->
+  <div class="confirm-backdrop" id="watchEditBackdrop" aria-hidden="true">
+    <div class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="watchEditTitle" style="max-width:480px;width:92vw;">
+      <h3 class="confirm-title" id="watchEditTitle">编辑关注备注与心理最高价</h3>
+      <div class="confirm-desc" id="watchEditSub" style="margin-bottom:10px;font-size:12px;color:var(--text-subtle);"></div>
+      <div class="watch-field" style="margin-bottom:10px;">
+        <label for="watchEditTargetWan">心理最高价（万元，留空表示不设置）</label>
+        <input type="number" id="watchEditTargetWan" step="any" min="0" placeholder="例如 220" />
+      </div>
+      <div class="watch-field">
+        <label for="watchEditNote">个人备注（看房记录、税费估算、风险笔记等）</label>
+        <textarea id="watchEditNote" rows="4" placeholder="记录看房情况、学区/租约核实、预期上限等..."></textarea>
+      </div>
+      <div class="confirm-actions" style="margin-top:14px;">
+        <button class="btn" id="btnWatchEditCancel" type="button">取消</button>
+        <button class="btn btn-primary" id="btnWatchEditSave" type="button">保存关注信息</button>
       </div>
     </div>
   </div>
@@ -1948,6 +2183,15 @@
         enrichActive: false,
         lastEnrichStatus: "idle",
         drawerRoundId: null,
+        drawerPropertyId: null,
+        drawerIsWatched: false,
+        watchlistItems: [],
+        watchSelectedRoundIds: new Set(),
+        watchSearchTimer: null,
+        editingWatchPropertyId: null,
+        pendingWatchIds: new Set(),
+        watchlistReqSeq: 0,
+        detailReqSeq: 0,
         consoleCursor: 0,
         consolePollTimer: null,
         lastConsoleStatus: "idle",
@@ -2144,7 +2388,7 @@
       }
 
       function populateCitySelects(cities) {
-        const selects = [$("filterCity"), $("bCity"), $("sCity")];
+        const selects = [$("filterCity"), $("wFilterCity"), $("bCity"), $("sCity")];
         for (const sel of selects) {
           const prev = sel.value;
           sel.innerHTML = '<option value="">全部城市</option>' +
@@ -2227,6 +2471,7 @@
         animateKpiValue($("kpiSold"), c.sold_rounds);
         animateKpiValue($("kpiFailed"), c.failed_rounds);
         animateKpiValue($("kpiEnriched"), c.enriched_rounds);
+        updateWatchBadge(c.watched_properties || 0);
         populateCitySelects(data.cities || []);
         updateAllDistrictMultis();
       }
@@ -2256,17 +2501,101 @@
         }
       }
 
-      async function apiPost(url, payload) {
-        const res = await fetch(url, {
-          method: "POST",
+      async function apiRequest(method, url, payload = undefined) {
+        const opts = {
+          method,
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload || {}),
-        });
+        };
+        if (payload !== undefined) {
+          opts.body = JSON.stringify(payload || {});
+        }
+        const res = await fetch(url, opts);
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           throw new Error(data.error || `请求失败 (${res.status})`);
         }
         return data;
+      }
+
+      async function apiPost(url, payload) {
+        return apiRequest("POST", url, payload || {});
+      }
+
+      async function apiPatch(url, payload) {
+        return apiRequest("PATCH", url, payload || {});
+      }
+
+      async function apiDelete(url) {
+        return apiRequest("DELETE", url);
+      }
+
+      function updateWatchBadge(count) {
+        const badge = $("watchTabBadge");
+        if (!badge) return;
+        const n = Math.max(0, Number(count || 0));
+        badge.textContent = String(n);
+        badge.style.display = n > 0 ? "inline-flex" : "none";
+        requestAnimationFrame(updateTabIndicator);
+      }
+
+      function renderWatchBtnHtml(propertyId, isWatched, compact = true) {
+        const on = Boolean(isWatched);
+        const cls = on ? "btn btn-sm btn-watch is-watched" : "btn btn-sm btn-watch";
+        const label = compact ? (on ? "★ 已关注" : "☆ 关注") : (on ? "★ 已关注" : "☆ 关注房源");
+        return `<button class="${cls}" data-property-id="${escapeHtml(propertyId)}" data-watched="${on ? "1" : "0"}" type="button" title="${on ? "点击取消关注" : "点击关注该房产（跨轮次追踪）"}">${label}</button>`;
+      }
+
+      function formatYuanToWanInput(yuan) {
+        if (yuan === null || yuan === undefined || Number.isNaN(Number(yuan))) return "";
+        return String(Number((Number(yuan) / 10000).toFixed(6)));
+      }
+
+      function renderTargetDiffHtml(diffYuan, badgeMode = false) {
+        if (diffYuan === null || diffYuan === undefined || Number.isNaN(Number(diffYuan))) return "";
+        const diff = Number(diffYuan);
+        if (Math.abs(diff) < 0.01) {
+          return badgeMode
+            ? '<span class="badge badge-green">持平心理价</span>'
+            : '<div class="target-diff-ok">持平心理价</div>';
+        }
+        if (diff < 0) {
+          return badgeMode
+            ? `<span class="badge badge-green">低于心理价 ${fmtWan(Math.abs(diff))}</span>`
+            : `<div class="target-diff-ok">低 ${fmtWan(Math.abs(diff))}</div>`;
+        }
+        return badgeMode
+          ? `<span class="badge badge-red">高于心理价 ${fmtWan(diff)}</span>`
+          : `<div class="target-diff-over">超 ${fmtWan(diff)}</div>`;
+      }
+
+      function setWatchButtonsDisabled(propertyId, disabled) {
+        const pidStr = String(propertyId);
+        document.querySelectorAll(`.btn-watch[data-property-id="${pidStr}"]`).forEach((btn) => {
+          btn.disabled = disabled;
+        });
+        if (state.drawerPropertyId === Number(propertyId) && $("btnDrawerWatch")) {
+          $("btnDrawerWatch").disabled = disabled;
+        }
+      }
+
+      function syncWatchButtonsInDom(propertyId, isWatched) {
+        const pidStr = String(propertyId);
+        const title = isWatched ? "点击取消关注" : "点击关注该房产（跨轮次追踪）";
+        document.querySelectorAll(`.btn-watch[data-property-id="${pidStr}"]`).forEach((btn) => {
+          btn.dataset.watched = isWatched ? "1" : "0";
+          btn.classList.toggle("is-watched", isWatched);
+          btn.textContent = isWatched ? "★ 已关注" : "☆ 关注";
+          btn.title = title;
+        });
+        if (state.drawerPropertyId === Number(propertyId)) {
+          state.drawerIsWatched = isWatched;
+          const dBtn = $("btnDrawerWatch");
+          if (dBtn) {
+            dBtn.classList.toggle("is-watched", isWatched);
+            dBtn.textContent = isWatched ? "★ 已关注" : "☆ 关注";
+            dBtn.title = title;
+          }
+        }
       }
 
       function syncBatchBar() {
@@ -2342,19 +2671,12 @@
         }
       }
 
-      function renderEnrichBanner(job) {
-        const banner = $("enrichBanner");
-        const info = $("enrichBannerInfo");
-        const actions = $("enrichBannerActions");
-        const fill = $("enrichProgressFill");
-
+      function renderEnrichBannerInto(banner, info, actions, fill, job, withMainIds) {
+        if (!banner || !info || !actions || !fill) return;
         if (!job || job.status === "idle") {
           banner.className = "enrich-banner";
-          state.enrichActive = false;
-          syncBatchBar();
           return;
         }
-
         const total = Math.max(1, Number(job.total || 0));
         const processed = Number(job.processed || 0);
         const pct = Math.min(100, Math.round((processed / total) * 100));
@@ -2391,17 +2713,18 @@
         info.innerHTML = `<div><strong>[${statusLabel}]</strong> ${escapeHtml(statsText)}</div>${detailLine}`;
 
         const btns = [];
+        const idAttr = (id) => (withMainIds ? `id="${id}" ` : "");
         if (job.status === "auth_required") {
-          btns.push('<button class="btn btn-sm btn-primary" id="btnResumeEnrich" type="button">已完成验证，继续采集</button>');
-          btns.push('<button class="btn btn-sm" id="btnCancelEnrich" type="button">终止任务</button>');
+          btns.push(`<button class="btn btn-sm btn-primary btn-resume-enrich" ${idAttr("btnResumeEnrich")}type="button">已完成验证，继续采集</button>`);
+          btns.push(`<button class="btn btn-sm btn-cancel-enrich" ${idAttr("btnCancelEnrich")}type="button">终止任务</button>`);
         } else if (job.status === "running") {
-          btns.push('<button class="btn btn-sm" id="btnCancelEnrich" type="button">终止任务</button>');
+          btns.push(`<button class="btn btn-sm btn-cancel-enrich" ${idAttr("btnCancelEnrich")}type="button">终止任务</button>`);
         } else {
-          btns.push('<button class="btn btn-sm" id="btnDismissEnrich" type="button">关闭提示</button>');
+          btns.push(`<button class="btn btn-sm btn-dismiss-enrich" ${idAttr("btnDismissEnrich")}type="button">关闭提示</button>`);
         }
         actions.innerHTML = btns.join("");
 
-        const resumeBtn = $("btnResumeEnrich");
+        const resumeBtn = actions.querySelector(".btn-resume-enrich");
         if (resumeBtn) {
           resumeBtn.addEventListener("click", async () => {
             resumeBtn.disabled = true;
@@ -2414,7 +2737,7 @@
             }
           });
         }
-        const cancelBtn = $("btnCancelEnrich");
+        const cancelBtn = actions.querySelector(".btn-cancel-enrich");
         if (cancelBtn) {
           cancelBtn.addEventListener("click", async () => {
             cancelBtn.disabled = true;
@@ -2426,16 +2749,32 @@
             }
           });
         }
-        const dismissBtn = $("btnDismissEnrich");
+        const dismissBtn = actions.querySelector(".btn-dismiss-enrich");
         if (dismissBtn) {
           dismissBtn.addEventListener("click", () => {
-            banner.className = "enrich-banner";
+            if ($("enrichBanner")) $("enrichBanner").className = "enrich-banner";
+            if ($("watchEnrichBanner")) $("watchEnrichBanner").className = "enrich-banner";
           });
         }
+      }
+
+      function renderEnrichBanner(job) {
+        if (!job || job.status === "idle") {
+          if ($("enrichBanner")) $("enrichBanner").className = "enrich-banner";
+          if ($("watchEnrichBanner")) $("watchEnrichBanner").className = "enrich-banner";
+          state.enrichActive = false;
+          syncBatchBar();
+          if (typeof syncWatchBatchBar === "function") syncWatchBatchBar();
+          return;
+        }
+
+        renderEnrichBannerInto($("enrichBanner"), $("enrichBannerInfo"), $("enrichBannerActions"), $("enrichProgressFill"), job, true);
+        renderEnrichBannerInto($("watchEnrichBanner"), $("watchEnrichBannerInfo"), $("watchEnrichBannerActions"), $("watchEnrichProgressFill"), job, false);
 
         const isActive = job.status === "running" || job.status === "auth_required";
         state.enrichActive = isActive;
         syncBatchBar();
+        if (typeof syncWatchBatchBar === "function") syncWatchBatchBar();
         renderDrawerEnrichBar(job);
         updateGlobalTaskPill();
         const reenrichBtn = $("btnDrawerReenrich");
@@ -2464,7 +2803,9 @@
             ["completed", "cancelled", "error"].includes(job.status)
           ) {
             state.selectedIds.clear();
+            state.watchSelectedRoundIds.clear();
             await Promise.all([loadOverview(), loadItems()]);
+            if (state.activeTab === "watchlist") await loadWatchlist();
             if (state.drawerRoundId && $("detailBackdrop").classList.contains("open")) {
               openDetail(state.drawerRoundId);
             }
@@ -2477,6 +2818,8 @@
       async function startBatchEnrich(roundIds, force) {
         $("btnBatchEnrich").disabled = true;
         if ($("btnDrawerReenrich")) $("btnDrawerReenrich").disabled = true;
+        if ($("btnWatchEnrichAll")) $("btnWatchEnrichAll").disabled = true;
+        if ($("btnWatchEnrichSelected")) $("btnWatchEnrichSelected").disabled = true;
         try {
           const job = await apiPost("/api/enrich", { round_ids: roundIds, force: Boolean(force) });
           state.lastEnrichStatus = job.status;
@@ -2486,8 +2829,10 @@
             scheduleEnrichPoll();
           } else if (job.status === "completed") {
             state.selectedIds.clear();
+            state.watchSelectedRoundIds.clear();
             showToast("详情采集完成", "success");
             await Promise.all([loadOverview(), loadItems()]);
+            if (state.activeTab === "watchlist") await loadWatchlist();
             if (state.drawerRoundId && $("detailBackdrop").classList.contains("open")) {
               openDetail(state.drawerRoundId);
             }
@@ -2495,6 +2840,7 @@
         } catch (err) {
           showError(err.message);
           syncBatchBar();
+          syncWatchBatchBar();
           if ($("btnDrawerReenrich")) $("btnDrawerReenrich").disabled = state.enrichActive;
         }
       }
@@ -2519,6 +2865,7 @@
         if (stages.length > 0) qs.set("stage", stages.join(","));
         if (risk !== "all") qs.set("risk_level", risk);
         if ($("filterFullShare").checked) qs.set("only_full_share", "1");
+        if ($("filterWatchedOnly").checked) qs.set("watched_only", "1");
         const detailState = $("filterDetailState").value;
         if (detailState !== "all") qs.set("detail_state", detailState);
         qs.set("sort", sort);
@@ -2537,6 +2884,10 @@
           state.total = data.total || 0;
           state.page = data.page || 1;
           const totalPages = Math.max(1, Math.ceil(state.total / state.pageSize));
+          if (state.total > 0 && state.page > totalPages) {
+            state.page = totalPages;
+            return loadItems();
+          }
           $("itemsSummary").textContent = `共 ${state.total} 条记录`;
           $("pageIndicator").textContent = `${state.page} / ${totalPages}`;
           $("btnPrevPage").disabled = state.page <= 1;
@@ -2619,6 +2970,7 @@
                 <td>${badgeRisk(it.risk_level)}</td>
                 <td>
                   <div class="actions-cell">
+                    ${renderWatchBtnHtml(it.property_id, it.is_watched)}
                     <button class="btn btn-sm btn-detail" data-round-id="${it.round_id}" type="button">详情</button>
                   </div>
                 </td>
@@ -2637,20 +2989,30 @@
       }
 
       async function openDetail(roundId) {
+        const reqSeq = ++state.detailReqSeq;
         state.drawerRoundId = roundId;
+        state.drawerPropertyId = null;
+        state.drawerIsWatched = false;
         const backdrop = $("detailBackdrop");
         const body = $("drawerBody");
         const ext = $("drawerExternalLink");
         const reenrichBtn = $("btnDrawerReenrich");
+        const watchBtn = $("btnDrawerWatch");
         $("drawerTitle").textContent = "正在加载标的详情...";
         $("drawerBadges").innerHTML = "";
         ext.style.display = "none";
         reenrichBtn.style.display = "inline-flex";
+        watchBtn.style.display = "none";
         body.innerHTML = '<div class="empty-state">加载中...</div>';
         backdrop.classList.add("open");
         backdrop.setAttribute("aria-hidden", "false");
         try {
           const d = await apiGet(`/api/items/${roundId}`);
+          if (reqSeq !== state.detailReqSeq) return;
+          state.drawerPropertyId = Number(d.property_id);
+          state.drawerIsWatched = Boolean(d.is_watched);
+          watchBtn.style.display = "inline-flex";
+          syncWatchButtonsInDom(d.property_id, state.drawerIsWatched);
           $("drawerTitle").textContent = d.title || `标的 #${roundId}`;
           reenrichBtn.textContent = d.detail_fetched_at ? "重新采集" : "采集详情";
           reenrichBtn.disabled = state.enrichActive;
@@ -2713,8 +3075,37 @@
             ? `<div class="section-title">标的物调查 / 描述</div><div class="text-box">${escapeHtml(d.survey_text)}</div>`
             : "";
 
+          const refPriceDrawer = d.current_price !== null ? d.current_price : d.initial_price;
+          const targetWanVal = formatYuanToWanInput(d.watch_target_price);
+          const diffHtmlDrawer = (d.is_watched && d.watch_target_price !== null && d.watch_target_price !== undefined && refPriceDrawer !== null)
+            ? renderTargetDiffHtml(Number(refPriceDrawer) - Number(d.watch_target_price), true)
+            : "";
+          const watchSection = d.is_watched
+            ? `<div class="watch-card">
+                <div class="watch-card-head">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <strong style="font-size:13px;">★ 已加入关注房源（跨轮次持续追踪）</strong>
+                    ${diffHtmlDrawer}
+                    ${d.watched_at ? `<span style="font-size:12px;color:var(--text-subtle);">关注于 ${escapeHtml(d.watched_at)}</span>` : ""}
+                  </div>
+                  <button class="btn btn-sm btn-primary" id="btnDrawerWatchSave" type="button">保存备注与心理价</button>
+                </div>
+                <div class="watch-form-grid">
+                  <div class="watch-field">
+                    <label for="drawerWatchTargetWan">心理最高价（万元）</label>
+                    <input type="number" id="drawerWatchTargetWan" step="any" min="0" value="${escapeHtml(targetWanVal)}" placeholder="留空不设上限" />
+                  </div>
+                  <div class="watch-field">
+                    <label for="drawerWatchNote">个人备注</label>
+                    <textarea id="drawerWatchNote" rows="2" placeholder="记录看房情况、税费、学区或出价计划...">${escapeHtml(d.watch_note || "")}</textarea>
+                  </div>
+                </div>
+              </div>`
+            : "";
+
           body.innerHTML = `
             <div class="drawer-enrich-bar" id="drawerEnrichBar"></div>
+            ${watchSection}
             <div class="detail-grid">
               <div class="detail-kv"><div class="detail-k">城市 / 区县</div><div class="detail-v">${escapeHtml([d.province, d.city, d.district].filter(Boolean).join(" / ") || "-")}</div></div>
               <div class="detail-kv"><div class="detail-k">小区名称</div><div class="detail-v">${escapeHtml(d.community_name || "-")}</div></div>
@@ -2760,6 +3151,21 @@
             inlineEnrichBtn.disabled = state.enrichActive;
             inlineEnrichBtn.addEventListener("click", () => {
               startBatchEnrich([roundId], true);
+            });
+          }
+          const drawerWatchSaveBtn = $("btnDrawerWatchSave");
+          if (drawerWatchSaveBtn) {
+            drawerWatchSaveBtn.addEventListener("click", async () => {
+              drawerWatchSaveBtn.disabled = true;
+              try {
+                await saveWatchDetails(
+                  d.property_id,
+                  $("drawerWatchTargetWan").value,
+                  $("drawerWatchNote").value,
+                );
+              } finally {
+                if ($("btnDrawerWatchSave")) $("btnDrawerWatchSave").disabled = false;
+              }
             });
           }
           if (state.enrichActive) {
@@ -2842,6 +3248,7 @@
                 <td class="num">${escapeHtml(r.end_time || "-")}</td>
                 <td>
                   <div class="actions-cell">
+                    ${renderWatchBtnHtml(r.property_id, r.is_watched)}
                     <button class="btn btn-sm btn-detail" data-round-id="${r.round_id}" type="button">详情</button>
                   </div>
                 </td>
@@ -2851,6 +3258,247 @@
         } catch (err) {
           body.innerHTML = `<tr><td colspan="12" class="empty-state">${escapeHtml(err.message)}</td></tr>`;
         }
+      }
+
+      function parseTargetWanToYuan(wanText) {
+        const trimmed = String(wanText || "").trim();
+        if (!trimmed) return null;
+        const val = Number(trimmed);
+        if (!Number.isFinite(val) || val < 0) {
+          throw new Error("心理最高价必须是大于等于 0 的数字");
+        }
+        return Math.round(val * 10000 * 100) / 100;
+      }
+
+      async function toggleWatch(propertyId, isCurrentlyWatched) {
+        const pid = Number(propertyId);
+        if (!pid || state.pendingWatchIds.has(pid)) return;
+        state.pendingWatchIds.add(pid);
+        setWatchButtonsDisabled(pid, true);
+        try {
+          const res = isCurrentlyWatched
+            ? await apiDelete(`/api/watchlist/${pid}`)
+            : await apiPost("/api/watchlist", { property_id: pid });
+          const nextWatched = Boolean(res.watched);
+          updateWatchBadge(res.watched_count);
+          syncWatchButtonsInDom(pid, nextWatched);
+          showToast(nextWatched ? "已加入关注房源" : "已取消关注", nextWatched ? "success" : "info", 1800);
+          if (state.activeTab === "watchlist") {
+            await loadWatchlist();
+          } else if (state.activeTab === "items" && $("filterWatchedOnly").checked && !nextWatched) {
+            await loadItems();
+          }
+          if ($("detailBackdrop").classList.contains("open") && state.drawerPropertyId === pid && state.drawerRoundId) {
+            await openDetail(state.drawerRoundId);
+          }
+        } catch (err) {
+          showError(err.message);
+        } finally {
+          state.pendingWatchIds.delete(pid);
+          setWatchButtonsDisabled(pid, false);
+        }
+      }
+
+      async function saveWatchDetails(propertyId, targetWanText, noteText) {
+        try {
+          const targetPrice = parseTargetWanToYuan(targetWanText);
+          const res = await apiPatch(`/api/watchlist/${propertyId}`, {
+            target_price: targetPrice,
+            note: String(noteText || "").trim(),
+          });
+          updateWatchBadge(res.watched_count);
+          showToast("已保存关注备注与心理最高价", "success", 2000);
+          if (state.activeTab === "watchlist") {
+            await loadWatchlist();
+          }
+          if (state.activeTab === "items") {
+            await loadItems();
+          }
+          if ($("detailBackdrop").classList.contains("open") && state.drawerPropertyId === Number(propertyId) && state.drawerRoundId) {
+            await openDetail(state.drawerRoundId);
+          }
+          return true;
+        } catch (err) {
+          showError(err.message);
+          return false;
+        }
+      }
+
+      function syncWatchBatchBar() {
+        const bar = $("watchBatchBar");
+        if (!bar) return;
+        const count = state.watchSelectedRoundIds.size;
+        const allIds = state.watchlistItems.map((it) => Number(it.round_id));
+        bar.classList.toggle("open", count > 0);
+        $("watchBatchCountText").innerHTML = count > 30
+          ? `已选 <strong style="color:var(--red);">${count}</strong> 套关注房源（单次最多刷新 30 套）`
+          : `已选 <strong>${count}</strong> 套关注房源`;
+        $("btnWatchClearSel").disabled = count === 0;
+        $("btnWatchEnrichSelected").disabled = count === 0 || count > 30 || state.enrichActive;
+        const allBtn = $("btnWatchEnrichAll");
+        if (allBtn) allBtn.disabled = state.enrichActive;
+
+        const chkAll = $("chkWatchSelectAll");
+        if (chkAll) {
+          const allSelected = allIds.length > 0 && allIds.every((id) => state.watchSelectedRoundIds.has(id));
+          chkAll.checked = allSelected;
+          chkAll.indeterminate = !allSelected && allIds.some((id) => state.watchSelectedRoundIds.has(id));
+        }
+      }
+
+      function buildWatchlistQuery() {
+        const qs = new URLSearchParams();
+        const q = $("wFilterQ").value.trim();
+        const city = $("wFilterCity").value;
+        const status = $("wFilterStatus").value;
+        const sort = $("wFilterSort").value;
+        if (q) qs.set("q", q);
+        if (city) qs.set("city", city);
+        if (status && status !== "all") qs.set("status", status);
+        qs.set("sort", sort || "watched_desc");
+        return qs.toString();
+      }
+
+      async function loadWatchlist() {
+        const body = $("watchlistBody");
+        if (!body) return;
+        const reqSeq = ++state.watchlistReqSeq;
+        const isUnfiltered = !$("wFilterQ").value.trim() && !$("wFilterCity").value && $("wFilterStatus").value === "all";
+        const loadingTimer = setTimeout(() => body.classList.add("is-loading"), 120);
+        try {
+          const data = await apiGet(`/api/watchlist?${buildWatchlistQuery()}`);
+          clearTimeout(loadingTimer);
+          body.classList.remove("is-loading");
+          if (reqSeq !== state.watchlistReqSeq) return;
+          const items = data.items || [];
+          state.watchlistItems = items;
+          const validRoundIds = new Set(items.map((it) => Number(it.round_id)));
+          for (const rid of Array.from(state.watchSelectedRoundIds)) {
+            if (!validRoundIds.has(rid)) state.watchSelectedRoundIds.delete(rid);
+          }
+          $("watchlistSummary").textContent = `共 ${items.length} 套关注房源`;
+          if (isUnfiltered) {
+            updateWatchBadge(items.length);
+          }
+
+          if (!items.length) {
+            body.innerHTML = `
+              <tr><td colspan="11" class="empty-state">
+                <strong>暂无符合条件的关注房源</strong>
+                <div style="margin-top:8px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+                  <button class="btn btn-sm" id="btnEmptyResetWatch" type="button">重置筛选</button>
+                  <button class="btn btn-sm btn-primary" id="btnEmptyGoItems" type="button">去房源列表关注</button>
+                </div>
+              </td></tr>
+            `;
+            if ($("btnEmptyResetWatch")) $("btnEmptyResetWatch").addEventListener("click", () => $("btnResetWatchlist").click());
+            if ($("btnEmptyGoItems")) $("btnEmptyGoItems").addEventListener("click", () => switchTab("items"));
+            syncWatchBatchBar();
+            return;
+          }
+
+          body.innerHTML = items.map((it) => {
+            const rid = Number(it.round_id);
+            const checkedAttr = state.watchSelectedRoundIds.has(rid) ? "checked" : "";
+            const refPrice = it.current_price !== null ? it.current_price : it.initial_price;
+            const loc = [it.city, it.district, it.community_name].filter(Boolean).join(" · ");
+            const roundBadge = it.total_rounds_for_property > 1
+              ? `<span class="badge badge-purple">共${it.total_rounds_for_property}轮</span>`
+              : "";
+            const noteHtml = it.watch_note
+              ? `<div class="watch-note-preview" title="${escapeHtml(it.watch_note)}">备注: ${escapeHtml(it.watch_note)}</div>`
+              : "";
+            let targetCell = '<span style="color:var(--text-subtle);">未设置</span>';
+            if (it.watch_target_price !== null && it.watch_target_price !== undefined) {
+              const diffLine = renderTargetDiffHtml(it.price_vs_target, false);
+              targetCell = `<div>${fmtWan(it.watch_target_price)}</div>${diffLine}`;
+            }
+
+            return `
+              <tr class="clickable-row${checkedAttr ? " row-selected" : ""}" data-round-id="${it.round_id}" data-property-id="${it.property_id}">
+                <td onclick="event.stopPropagation()"><input type="checkbox" class="watch-row-select" data-round-id="${it.round_id}" ${checkedAttr} /></td>
+                <td class="title-cell">
+                  <div class="item-title">${escapeHtml(it.title)}</div>
+                  <div class="item-sub">
+                    ${badgePlatform(it.platform)}
+                    ${badgeType(it.property_type)}
+                    ${it.detail_fetched_at ? '<span class="badge badge-green">已抓详情</span>' : ""}
+                    ${loc ? `<span class="item-loc" title="${escapeHtml(loc)}">${escapeHtml(loc)}</span>` : ""}
+                  </div>
+                  ${noteHtml}
+                </td>
+                <td>
+                  <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;">
+                    <span class="badge badge-slate">${escapeHtml(it.stage || "未知")}</span>
+                    ${roundBadge}
+                  </div>
+                </td>
+                <td>${badgeStatus(it.status)}</td>
+                <td class="num">
+                  <div class="price-main">${fmtWan(refPrice)}</div>
+                  <div class="price-sub">起拍 ${fmtWan(it.initial_price)}</div>
+                </td>
+                <td class="num">${targetCell}</td>
+                <td class="num">${fmtDiscount(it.discount_rate)}</td>
+                <td class="num">
+                  <div>${it.area_sqm !== null ? fmtNum(it.area_sqm, "㎡") : "-"}</div>
+                  <div class="price-sub">${it.unit_price !== null ? fmtNum(it.unit_price, "元/㎡") : "-"}</div>
+                </td>
+                <td>${badgeRisk(it.risk_level)}</td>
+                <td class="num">
+                  <div>${escapeHtml(it.end_time || "-")}</div>
+                  <div class="price-sub">关注 ${escapeHtml((it.watched_at || "").slice(0, 16))}</div>
+                </td>
+                <td>
+                  <div class="actions-cell">
+                    <button class="btn btn-sm btn-detail" data-round-id="${it.round_id}" type="button">详情</button>
+                    <button class="btn btn-sm btn-watch-edit" data-property-id="${it.property_id}" type="button">备注</button>
+                    <button class="btn btn-sm btn-watch-remove" data-property-id="${it.property_id}" type="button" title="取消关注">取关</button>
+                  </div>
+                </td>
+              </tr>
+            `;
+          }).join("");
+          syncWatchBatchBar();
+        } catch (err) {
+          clearTimeout(loadingTimer);
+          body.classList.remove("is-loading");
+          if (reqSeq !== state.watchlistReqSeq) return;
+          showError(err.message);
+          body.innerHTML = `<tr><td colspan="11" class="empty-state">${escapeHtml(err.message)}</td></tr>`;
+          syncWatchBatchBar();
+        }
+      }
+
+      function openWatchEditModal(propertyId) {
+        const item = state.watchlistItems.find((it) => Number(it.property_id) === Number(propertyId));
+        if (!item) return;
+        state.editingWatchPropertyId = Number(propertyId);
+        $("watchEditSub").textContent = item.title || `房产 #${propertyId}`;
+        $("watchEditTargetWan").value = formatYuanToWanInput(item.watch_target_price);
+        $("watchEditNote").value = item.watch_note || "";
+        $("watchEditBackdrop").classList.add("open");
+        $("watchEditBackdrop").setAttribute("aria-hidden", "false");
+        setTimeout(() => $("watchEditTargetWan").focus(), 40);
+      }
+
+      function closeWatchEditModal() {
+        state.editingWatchPropertyId = null;
+        $("watchEditBackdrop").classList.remove("open");
+        $("watchEditBackdrop").setAttribute("aria-hidden", "true");
+      }
+
+      function triggerWatchEnrich(roundIds) {
+        if (!roundIds.length) {
+          showToast("当前关注列表为空，无可刷新的房源", "info", 2000);
+          return;
+        }
+        let targetIds = roundIds;
+        if (roundIds.length > 30) {
+          targetIds = roundIds.slice(0, 30);
+          showToast("单次最多刷新 30 套，已提交前 30 套关注房源", "info", 2600);
+        }
+        startBatchEnrich(targetIds, true);
       }
 
       async function loadStats() {
@@ -2989,7 +3637,7 @@
                   cb.checked = stageSet.has(cb.value);
                 });
               }
-              if (prefs.activeTab && ["items", "bargains", "stats", "logs", "console"].includes(prefs.activeTab)) {
+              if (prefs.activeTab && ["items", "watchlist", "bargains", "stats", "logs", "console"].includes(prefs.activeTab)) {
                 state.activeTab = prefs.activeTab;
               }
             }
@@ -3019,6 +3667,7 @@
         });
         requestAnimationFrame(updateTabIndicator);
         if (tabName === "items") loadItems();
+        if (tabName === "watchlist") loadWatchlist();
         if (tabName === "bargains") loadBargains();
         if (tabName === "stats") loadStats();
         if (tabName === "logs") loadLogs();
@@ -3111,6 +3760,7 @@
             if (data.status === "succeeded") showToast("后台任务执行完成，数据已更新", "success");
             else if (data.status === "failed") showToast("后台任务执行失败，请查看日志", "error", 5000);
             await Promise.all([loadOverview(), loadItems(), loadLogs()]);
+            if (state.activeTab === "watchlist") await loadWatchlist();
           }
         } catch (err) {
           showError(err.message);
@@ -3204,7 +3854,7 @@
         loadBargains();
       });
 
-      ["filterPlatform", "filterType", "filterRisk", "filterSort", "filterFullShare", "filterDetailState"]
+      ["filterPlatform", "filterType", "filterRisk", "filterSort", "filterFullShare", "filterWatchedOnly", "filterDetailState"]
         .forEach((id) => {
           $(id).addEventListener("change", () => {
             state.page = 1;
@@ -3405,6 +4055,7 @@
         $("filterRisk").value = "all";
         $("filterSort").value = "end_time_desc";
         $("filterFullShare").checked = false;
+        $("filterWatchedOnly").checked = false;
         $("filterDetailState").value = "all";
         state.page = 1;
         saveUiPrefs();
@@ -3506,7 +4157,18 @@
         startBatchEnrich([state.drawerRoundId], true);
       });
 
+      $("btnDrawerWatch").addEventListener("click", () => {
+        if (!state.drawerPropertyId) return;
+        toggleWatch(state.drawerPropertyId, state.drawerIsWatched);
+      });
+
       $("itemsBody").addEventListener("click", (e) => {
+        const watchBtn = e.target.closest(".btn-watch");
+        if (watchBtn) {
+          e.stopPropagation();
+          toggleWatch(Number(watchBtn.dataset.propertyId), watchBtn.dataset.watched === "1");
+          return;
+        }
         if (e.target.closest(".row-select")) return;
         const btn = e.target.closest(".btn-detail");
         const row = e.target.closest("tr.clickable-row");
@@ -3521,15 +4183,126 @@
         if (e.target === $("detailBackdrop")) closeDrawer();
       });
       document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape") closeDrawer();
+        if (e.key === "Escape") {
+          closeDrawer();
+          closeWatchEditModal();
+        }
       });
 
       $("bargainsBody").addEventListener("click", (e) => {
+        const watchBtn = e.target.closest(".btn-watch");
+        if (watchBtn) {
+          e.stopPropagation();
+          toggleWatch(Number(watchBtn.dataset.propertyId), watchBtn.dataset.watched === "1");
+          return;
+        }
         const btn = e.target.closest(".btn-detail");
         const row = e.target.closest("tr.clickable-row");
         const target = btn || row;
         if (target && target.dataset.roundId) {
           openDetail(Number(target.dataset.roundId));
+        }
+      });
+
+      $("wFilterQ").addEventListener("input", () => {
+        clearTimeout(state.watchSearchTimer);
+        state.watchSearchTimer = setTimeout(loadWatchlist, 280);
+      });
+      $("wFilterQ").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          clearTimeout(state.watchSearchTimer);
+          loadWatchlist();
+        }
+      });
+      ["wFilterCity", "wFilterStatus", "wFilterSort"].forEach((id) => {
+        $(id).addEventListener("change", loadWatchlist);
+      });
+      $("btnResetWatchlist").addEventListener("click", () => {
+        $("wFilterQ").value = "";
+        $("wFilterCity").value = "";
+        $("wFilterStatus").value = "all";
+        $("wFilterSort").value = "watched_desc";
+        loadWatchlist();
+        showToast("已重置关注筛选", "info", 1500);
+      });
+      $("chkWatchSelectAll").addEventListener("change", () => {
+        const checked = $("chkWatchSelectAll").checked;
+        state.watchlistItems.forEach((it) => {
+          const rid = Number(it.round_id);
+          if (checked) state.watchSelectedRoundIds.add(rid);
+          else state.watchSelectedRoundIds.delete(rid);
+        });
+        document.querySelectorAll("#watchlistBody .watch-row-select").forEach((cb) => {
+          cb.checked = checked;
+          const row = cb.closest("tr");
+          if (row) row.classList.toggle("row-selected", checked);
+        });
+        syncWatchBatchBar();
+      });
+      $("watchlistBody").addEventListener("change", (e) => {
+        const cb = e.target.closest(".watch-row-select");
+        if (!cb) return;
+        const rid = Number(cb.dataset.roundId);
+        if (cb.checked) state.watchSelectedRoundIds.add(rid);
+        else state.watchSelectedRoundIds.delete(rid);
+        const row = cb.closest("tr");
+        if (row) row.classList.toggle("row-selected", cb.checked);
+        syncWatchBatchBar();
+      });
+      $("watchlistBody").addEventListener("click", (e) => {
+        const editBtn = e.target.closest(".btn-watch-edit");
+        if (editBtn) {
+          e.stopPropagation();
+          openWatchEditModal(Number(editBtn.dataset.propertyId));
+          return;
+        }
+        const removeBtn = e.target.closest(".btn-watch-remove");
+        if (removeBtn) {
+          e.stopPropagation();
+          toggleWatch(Number(removeBtn.dataset.propertyId), true);
+          return;
+        }
+        if (e.target.closest(".watch-row-select")) return;
+        const btn = e.target.closest(".btn-detail");
+        const row = e.target.closest("tr.clickable-row");
+        const target = btn || row;
+        if (target && target.dataset.roundId) {
+          openDetail(Number(target.dataset.roundId));
+        }
+      });
+      $("btnWatchClearSel").addEventListener("click", () => {
+        state.watchSelectedRoundIds.clear();
+        document.querySelectorAll("#watchlistBody .watch-row-select").forEach((cb) => {
+          cb.checked = false;
+          const row = cb.closest("tr");
+          if (row) row.classList.remove("row-selected");
+        });
+        syncWatchBatchBar();
+      });
+      $("btnWatchEnrichSelected").addEventListener("click", () => {
+        triggerWatchEnrich(Array.from(state.watchSelectedRoundIds));
+      });
+      $("btnWatchEnrichAll").addEventListener("click", () => {
+        const ids = state.watchSelectedRoundIds.size > 0
+          ? Array.from(state.watchSelectedRoundIds)
+          : state.watchlistItems.map((it) => Number(it.round_id));
+        triggerWatchEnrich(ids);
+      });
+      $("btnWatchEditCancel").addEventListener("click", closeWatchEditModal);
+      $("watchEditBackdrop").addEventListener("click", (e) => {
+        if (e.target === $("watchEditBackdrop")) closeWatchEditModal();
+      });
+      $("btnWatchEditSave").addEventListener("click", async () => {
+        if (!state.editingWatchPropertyId) return;
+        const pid = state.editingWatchPropertyId;
+        const saveBtn = $("btnWatchEditSave");
+        saveBtn.disabled = true;
+        try {
+          if (await saveWatchDetails(pid, $("watchEditTargetWan").value, $("watchEditNote").value)) {
+            closeWatchEditModal();
+          }
+        } finally {
+          saveBtn.disabled = false;
         }
       });
 

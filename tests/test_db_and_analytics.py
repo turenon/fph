@@ -14,7 +14,7 @@ from fph.config import (
     load_config,
     normalize_statuses,
 )
-from fph.db import CN_TZ, AuctionDB
+from fph.db import CN_TZ, AuctionDB, normalize_target_price, normalize_watch_note
 from fph.models import RawAuctionDetail, RawAuctionItem, SyncSummary
 
 
@@ -910,6 +910,195 @@ ended_refresh_window_days = 15
             cp_after = ro_db.get_checkpoint("taobao", "福州市-住宅", "ended:2")
             self.assertIsNotNone(cp_after)
             self.assertEqual(cp_after["next_page"], 9)
+
+    def test_watchlist_crud_latest_round_and_cleanup_protection(self) -> None:
+        # Property 1: two rounds (expired failed round 1 -> active ongoing round 2)
+        p1_id, r1_id, _ = self.db.upsert_list_item(
+            RawAuctionItem(
+                platform="taobao",
+                item_id="wl_p1_r1",
+                url="https://sf-item.taobao.com/sf_item/wl_p1_r1.htm",
+                title="【一拍】福州市鼓楼区左海公园旁8幢501室住宅",
+                province="福建",
+                city="福州",
+                stage="一拍",
+                status="failed",
+                initial_price=2_000_000,
+                current_price=2_000_000,
+                end_time="2024-01-10 10:00:00",
+                category_hint="50025969",
+            )
+        )
+        p1_id_2, r2_id, _ = self.db.upsert_list_item(
+            RawAuctionItem(
+                platform="taobao",
+                item_id="wl_p1_r2",
+                url="https://sf-item.taobao.com/sf_item/wl_p1_r2.htm",
+                title="【二拍】福州市鼓楼区左海公园旁8#楼501室不动产",
+                province="福建",
+                city="福州",
+                stage="二拍",
+                status="ongoing",
+                initial_price=1_600_000,
+                current_price=1_650_000,
+                consult_price=2_200_000,
+                end_time="2026-12-20 10:00:00",
+                category_hint="50025969",
+            )
+        )
+        self.assertEqual(p1_id, p1_id_2)
+
+        # Property 2 (watched, expired commercial): should also be protected by cleanup_stale_data
+        p2_id, p2_r_id, _ = self.db.upsert_list_item(
+            RawAuctionItem(
+                platform="taobao",
+                item_id="wl_p2_old_shop",
+                url="https://sf-item.taobao.com/sf_item/wl_p2_old_shop.htm",
+                title="福州市台江区老店面商业用房",
+                province="福建",
+                city="福州",
+                status="failed",
+                initial_price=900_000,
+                current_price=900_000,
+                end_time="2024-02-01 10:00:00",
+            )
+        )
+        # Property 3 (unwatched, expired commercial): should be deleted by cleanup_stale_data
+        p3_id, _, _ = self.db.upsert_list_item(
+            RawAuctionItem(
+                platform="taobao",
+                item_id="wl_p3_unwatched",
+                url="https://sf-item.taobao.com/sf_item/wl_p3_unwatched.htm",
+                title="福州市台江区另一商铺商业用房",
+                province="福建",
+                city="福州",
+                status="failed",
+                initial_price=800_000,
+                current_price=800_000,
+                end_time="2024-02-01 10:00:00",
+            )
+        )
+
+        # Missing property raises LookupError
+        with self.assertRaises(LookupError):
+            self.db.watch_property(999999)
+
+        # Watch with note and target_price
+        w1 = self.db.watch_property(p1_id, note="学区不错，需实地看采光", target_price=1_800_000)
+        self.assertEqual(w1["property_id"], p1_id)
+        self.assertEqual(w1["note"], "学区不错，需实地看采光")
+        self.assertEqual(w1["target_price"], 1_800_000.0)
+
+        # Idempotent re-watch without fields preserves note and target_price
+        w1_again = self.db.watch_property(p1_id)
+        self.assertEqual(w1_again["note"], "学区不错，需实地看采光")
+        self.assertEqual(w1_again["target_price"], 1_800_000.0)
+
+        # Watch p2 too
+        self.db.watch_property(p2_id)
+        self.assertEqual(self.db.count_watched_properties(), 2)
+
+        # list_watched_properties deduplicates p1 across rounds and selects ongoing r2
+        watched_list = self.db.list_watched_properties()
+        self.assertEqual(len(watched_list), 2)
+        p1_entry = next(it for it in watched_list if it["property_id"] == p1_id)
+        self.assertEqual(p1_entry["round_id"], r2_id)
+        self.assertEqual(p1_entry["total_rounds_for_property"], 2)
+        self.assertTrue(p1_entry["is_watched"])
+        self.assertEqual(p1_entry["price_vs_target"], -150_000.0)
+
+        # Search by note and filter by status
+        by_note = self.db.list_watched_properties(q="采光")
+        self.assertEqual([it["property_id"] for it in by_note], [p1_id])
+        by_active = self.db.list_watched_properties(status="active")
+        self.assertEqual([it["property_id"] for it in by_active], [p1_id])
+
+        # Update note and clear target_price
+        w1_upd = self.db.update_watch_property(p1_id, note="已看房", target_price=None)
+        self.assertEqual(w1_upd["note"], "已看房")
+        self.assertIsNone(w1_upd["target_price"])
+
+        # cleanup_stale_data protects watched properties (p1's expired round1 + p2), deletes p3
+        clean_res = self.db.cleanup_stale_data(
+            min_date="2025-01-01 00:00:00",
+            allowed_property_types=["residential"],
+            dry_run=False,
+        )
+        self.assertGreaterEqual(clean_res["protected_watched_rounds"], 2)
+        self.assertIsNotNone(self.db.conn.execute("SELECT 1 FROM auction_rounds WHERE id = ?", (r1_id,)).fetchone())
+        self.assertIsNotNone(self.db.conn.execute("SELECT 1 FROM auction_rounds WHERE id = ?", (p2_r_id,)).fetchone())
+        self.assertIsNone(self.db.conn.execute("SELECT 1 FROM properties WHERE id = ?", (p3_id,)).fetchone())
+
+        # Unwatch p2 removes watch row only, property remains intact
+        self.assertTrue(self.db.unwatch_property(p2_id))
+        self.assertFalse(self.db.unwatch_property(p2_id))
+        self.assertEqual(self.db.count_watched_properties(), 1)
+        self.assertIsNotNone(self.db.conn.execute("SELECT 1 FROM properties WHERE id = ?", (p2_id,)).fetchone())
+
+    def test_watchlist_validation_count_consistency_and_readonly_legacy(self) -> None:
+        # 1. normalize_target_price boundaries
+        self.assertIsNone(normalize_target_price(None))
+        self.assertIsNone(normalize_target_price(""))
+        self.assertIsNone(normalize_target_price("   "))
+        self.assertEqual(normalize_target_price("123456.789"), 123456.79)
+        for bad_price in (-1, float("nan"), float("inf"), True, False, 1e13, "abc"):
+            with self.assertRaises(ValueError, msg=f"bad_price={bad_price!r}"):
+                normalize_target_price(bad_price)
+
+        # 2. normalize_watch_note boundaries
+        self.assertEqual(normalize_watch_note(None), "")
+        self.assertEqual(normalize_watch_note("  备注  "), "备注")
+        for bad_note in (123, ["a"], {"k": "v"}, "x" * 2001):
+            with self.assertRaises(ValueError, msg=f"bad_note={type(bad_note)}"):
+                normalize_watch_note(bad_note)
+
+        # 3. update_watch_property on unwatched property raises LookupError
+        p_id, _, _ = self.db.upsert_list_item(
+            RawAuctionItem(
+                platform="taobao",
+                item_id="wl_val_1",
+                url="https://sf-item.taobao.com/sf_item/wl_val_1.htm",
+                title="福州市鼓楼区测试小区100%住宅",
+                province="福建",
+                city="福州市",
+                status="ongoing",
+            )
+        )
+        with self.assertRaises(LookupError):
+            self.db.update_watch_property(p_id, note="未关注")
+
+        # 4. Property without rounds is NOT counted in count_watched_properties (consistent with list)
+        self.db.conn.execute(
+            """
+            INSERT INTO properties (property_key, province, city, property_type, first_seen_at, updated_at)
+            VALUES ('no_round_key', '福建', '福州', 'residential', '2026-01-01 00:00:00', '2026-01-01 00:00:00')
+            """
+        )
+        no_round_pid = int(
+            self.db.conn.execute("SELECT id FROM properties WHERE property_key = 'no_round_key'").fetchone()[0]
+        )
+        self.db.watch_property(no_round_pid, note="无轮次")
+        self.assertEqual(self.db.count_watched_properties(), 0)
+        self.assertEqual(self.db.list_watched_properties(), [])
+
+        # 5. LIKE escaping & city/sort filters on watched property
+        self.db.watch_property(p_id, note="重点50%折", target_price=1_000_000)
+        self.assertEqual(self.db.count_watched_properties(), 1)
+        self.assertEqual(len(self.db.list_watched_properties(q="50%", city="福州", sort="price_asc")), 1)
+        self.assertEqual(self.db.list_watched_properties(q="50%", city="厦门"), [])
+
+        # 6. Legacy read-only DB without watched_properties does not raise
+        legacy_db = Path(self.tmpdir.name) / "legacy_watch.db"
+        conn = sqlite3.connect(str(legacy_db))
+        conn.execute("CREATE TABLE properties (id INTEGER PRIMARY KEY)")
+        conn.execute("CREATE TABLE auction_rounds (id INTEGER PRIMARY KEY, property_id INTEGER)")
+        conn.commit()
+        conn.close()
+        with AuctionDB(legacy_db, read_only=True) as ro:
+            self.assertFalse(ro.has_watched_table())
+            self.assertEqual(ro.count_watched_properties(), 0)
+            self.assertEqual(ro.get_watch_map([1]), {})
+            self.assertEqual(ro.list_watched_properties(), [])
 
 
 if __name__ == "__main__":

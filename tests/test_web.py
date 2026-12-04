@@ -893,6 +893,164 @@ class WebDashboardTest(unittest.TestCase):
             server.server_close()
             thread.join(timeout=5)
 
+    def test_watchlist_api_crud_filters_and_csrf(self) -> None:
+        server = create_web_server(
+            AppConfig(storage=StorageConfig(db_path=self.db_path)),
+            host="127.0.0.1",
+            port=0,
+        )
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def _req(
+            method: str,
+            path: str,
+            body: dict | None = None,
+            *,
+            headers: dict[str, str] | None = None,
+        ) -> tuple[int, dict]:
+            hdrs: dict[str, str] = {}
+            if body is not None:
+                hdrs["Content-Type"] = "application/json"
+            if headers:
+                hdrs.update(headers)
+            req = Request(
+                f"{base}{path}",
+                data=(json.dumps(body).encode("utf-8") if body is not None else None),
+                headers=hdrs,
+                method=method,
+            )
+            try:
+                with urlopen(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except HTTPError as exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+
+        try:
+            # Find property_id for w_101_r2 (2 rounds) and w_202_r2 (active bargain)
+            with AuctionDB(self.db_path) as db:
+                row1 = db.conn.execute(
+                    "SELECT id, property_id FROM auction_rounds WHERE item_id = 'w_101_r2'"
+                ).fetchone()
+                row2 = db.conn.execute(
+                    "SELECT id, property_id FROM auction_rounds WHERE item_id = 'w_202_r2'"
+                ).fetchone()
+                p1_id = int(row1["property_id"])
+                p2_id = int(row2["property_id"])
+                r2_active_id = int(row2["id"])
+
+            # 1. Overview shows 0 watched initially
+            c_ov, ov = _req("GET", "/api/overview")
+            self.assertEqual(c_ov, 200)
+            self.assertEqual(ov["counts"]["watched_properties"], 0)
+
+            # 2. Cross-origin CSRF blocked on POST/PATCH/DELETE
+            c_csrf_post, _ = _req("POST", "/api/watchlist", {"property_id": p1_id}, headers={"Origin": "http://evil.example"})
+            self.assertEqual(c_csrf_post, 403)
+            c_csrf_patch, _ = _req("PATCH", f"/api/watchlist/{p1_id}", {"note": "x"}, headers={"Origin": "http://evil.example"})
+            self.assertEqual(c_csrf_patch, 403)
+            c_csrf_del, _ = _req("DELETE", f"/api/watchlist/{p1_id}", headers={"Origin": "http://evil.example"})
+            self.assertEqual(c_csrf_del, 403)
+
+            # 3. Missing property -> 404
+            c_404, _ = _req("POST", "/api/watchlist", {"property_id": 999999})
+            self.assertEqual(c_404, 404)
+
+            # 4. Watch both properties
+            c_w1, res1 = _req("POST", "/api/watchlist", {"property_id": p1_id, "note": "温泉花园二拍成交观察", "target_price": 1_700_000})
+            self.assertEqual(c_w1, 200)
+            self.assertTrue(res1["watched"])
+            self.assertEqual(res1["watched_count"], 1)
+
+            c_w2, res2 = _req("POST", "/api/watchlist", {"property_id": p2_id})
+            self.assertEqual(c_w2, 200)
+            self.assertEqual(res2["watched_count"], 2)
+
+            # 5. GET /api/watchlist returns deduplicated properties + note search
+            c_wl, wl = _req("GET", "/api/watchlist")
+            self.assertEqual(c_wl, 200)
+            self.assertEqual(wl["total"], 2)
+            p1_wl = next(it for it in wl["items"] if it["property_id"] == p1_id)
+            self.assertEqual(p1_wl["round_id"], self.r2_id)
+            self.assertEqual(p1_wl["price_vs_target"], 50_000.0)
+
+            c_wl_q, wl_q = _req("GET", f"/api/watchlist?q={quote('温泉花园二拍成交观察')}")
+            self.assertEqual(c_wl_q, 200)
+            self.assertEqual([it["property_id"] for it in wl_q["items"]], [p1_id])
+
+            # 6. GET /api/items?watched_only=1 & detail & bargains include watch info
+            c_items, items_data = _req("GET", "/api/items?watched_only=1")
+            self.assertEqual(c_items, 200)
+            self.assertEqual(items_data["total"], 3)  # p1 has 2 rounds + p2 has 1 round
+            self.assertTrue(all(it["is_watched"] for it in items_data["items"]))
+
+            c_det, det = _req("GET", f"/api/items/{self.r2_id}")
+            self.assertEqual(c_det, 200)
+            self.assertTrue(det["is_watched"])
+            self.assertEqual(det["watch_note"], "温泉花园二拍成交观察")
+            self.assertEqual(det["watch_target_price"], 1_700_000.0)
+
+            c_barg, barg = _req("GET", "/api/bargains")
+            self.assertEqual(c_barg, 200)
+            p2_barg = next(it for it in barg["rows"] if it["round_id"] == r2_active_id)
+            self.assertEqual(p2_barg["property_id"], p2_id)
+            self.assertTrue(p2_barg["is_watched"])
+
+            # 7. PATCH updates note and target_price
+            c_pat, pat = _req("PATCH", f"/api/watchlist/{p2_id}", {"note": "橘园洲重点跟进", "target_price": 1_500_000})
+            self.assertEqual(c_pat, 200)
+            self.assertEqual(pat["note"], "橘园洲重点跟进")
+            self.assertEqual(pat["target_price"], 1_500_000.0)
+
+            # 8. DELETE removes watch record and updates overview count
+            c_del, del_res = _req("DELETE", f"/api/watchlist/{p1_id}")
+            self.assertEqual(c_del, 200)
+            self.assertFalse(del_res["watched"])
+            self.assertTrue(del_res["removed"])
+            self.assertEqual(del_res["watched_count"], 1)
+
+            _, ov_after = _req("GET", "/api/overview")
+            self.assertEqual(ov_after["counts"]["watched_properties"], 1)
+
+            # 9. Input validation & edge guards (400 / 403 / 404) & HTML anchors
+            for bad_pid in (1.9, 0, -1, True, "abc"):
+                c_bad, _ = _req("POST", "/api/watchlist", {"property_id": bad_pid})
+                self.assertEqual(c_bad, 400, f"bad_pid={bad_pid!r}")
+
+            c_bad_note, _ = _req("POST", "/api/watchlist", {"property_id": p2_id, "note": ["not-a-str"]})
+            self.assertEqual(c_bad_note, 400)
+            c_bad_price, _ = _req("PATCH", f"/api/watchlist/{p2_id}", {"target_price": -10})
+            self.assertEqual(c_bad_price, 400)
+            c_patch_missing, _ = _req("PATCH", f"/api/watchlist/{p1_id}", {"note": "已取关"})
+            self.assertEqual(c_patch_missing, 404)
+
+            c_null_orig, _ = _req("POST", "/api/watchlist", {"property_id": p2_id}, headers={"Origin": "null"})
+            self.assertEqual(c_null_orig, 403)
+            c_bad_ref, _ = _req("DELETE", f"/api/watchlist/{p2_id}", headers={"Referer": "https://evil.example/x"})
+            self.assertEqual(c_bad_ref, 403)
+            req_no_json = Request(
+                f"{base}/api/watchlist/{p2_id}",
+                data=b'{"note":"x"}',
+                headers={"Content-Type": "text/plain"},
+                method="PATCH",
+            )
+            with self.assertRaises(HTTPError) as ctx_ct:
+                urlopen(req_no_json, timeout=5)
+            self.assertEqual(ctx_ct.exception.code, 403)
+            ctx_ct.exception.close()
+
+            with urlopen(f"{base}/", timeout=5) as html_resp:
+                html_text = html_resp.read().decode("utf-8")
+            self.assertIn('id="tab-watchlist"', html_text)
+            self.assertIn('id="watchEditBackdrop"', html_text)
+            self.assertIn('id="filterWatchedOnly"', html_text)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from fph.analytics import find_bargain_candidates, get_market_summary
 from fph.config import AppConfig
-from fph.db import AuctionDB, build_district_filter, escape_like, now_str
+from fph.db import AuctionDB, UNSET, build_district_filter, escape_like, expand_status_filter, now_str
 from fph.pipeline import build_provider, build_providers, close_providers, resolve_region_provider_name
 from fph.providers.base import AuctionProvider, AuthRequiredError, ProviderError
 from fph.providers.ego_runtime import EgoBrowserRunner
@@ -109,6 +109,38 @@ def _row_with_tags(row: Any) -> dict[str, Any]:
     return item
 
 
+def _attach_watch_info(db: AuctionDB, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not items:
+        return items
+    prop_ids = [int(it["property_id"]) for it in items if it.get("property_id") is not None]
+    watch_map = db.get_watch_map(prop_ids)
+    for it in items:
+        pid = it.get("property_id")
+        info = watch_map.get(int(pid)) if pid is not None else None
+        it["is_watched"] = info is not None
+        it["watch_note"] = info["note"] if info is not None else ""
+        it["watch_target_price"] = info["target_price"] if info is not None else None
+        it["watched_at"] = info["created_at"] if info is not None else None
+    return items
+
+
+def _parse_positive_int(raw_val: Any, field_name: str) -> int:
+    if isinstance(raw_val, (bool, float)):
+        raise ValueError(f"{field_name} 必须是正整数")
+    if isinstance(raw_val, int):
+        val = raw_val
+    elif isinstance(raw_val, str):
+        stripped = raw_val.strip()
+        if not stripped or not stripped.isdigit():
+            raise ValueError(f"{field_name} 必须是正整数")
+        val = int(stripped)
+    else:
+        raise ValueError(f"{field_name} 必须是正整数")
+    if val <= 0:
+        raise ValueError(f"{field_name} 必须是正整数")
+    return val
+
+
 def _query_overview(db: AuctionDB, db_path: Path) -> dict[str, Any]:
     counts_row = db.conn.execute(
         """
@@ -177,6 +209,7 @@ def _query_overview(db: AuctionDB, db_path: Path) -> dict[str, Any]:
             "sold_rounds": int(counts_row["sold_rounds"] or 0),
             "failed_rounds": int(counts_row["failed_rounds"] or 0),
             "enriched_rounds": int(counts_row["enriched_rounds"] or 0),
+            "watched_properties": db.count_watched_properties(),
         },
         "platforms": platforms,
         "property_types": prop_types,
@@ -187,7 +220,9 @@ def _query_overview(db: AuctionDB, db_path: Path) -> dict[str, Any]:
     }
 
 
-def _build_items_where(params: dict[str, list[str]]) -> tuple[str, list[Any]]:
+def _build_items_where(
+    params: dict[str, list[str]], *, has_watched_table: bool = True
+) -> tuple[str, list[Any]]:
     q = _first_param(params, "q")
     platform = _first_param(params, "platform", "all")
     city = _first_param(params, "city")
@@ -200,6 +235,7 @@ def _build_items_where(params: dict[str, list[str]]) -> tuple[str, list[Any]]:
     only_full_share = _parse_bool(_first_param(params, "only_full_share"))
     only_enriched = _parse_bool(_first_param(params, "only_enriched"))
     missing_metric = _parse_bool(_first_param(params, "missing_metric"))
+    watched_only = _parse_bool(_first_param(params, "watched_only"))
     detail_state = _first_param(params, "detail_state", "all")
     max_discount = _parse_optional_float(_first_param(params, "max_discount"))
 
@@ -226,18 +262,7 @@ def _build_items_where(params: dict[str, list[str]]) -> tuple[str, list[Any]]:
         where_clauses.append("property_type = ?")
         sql_params.append(property_type)
     if status and status != "all":
-        expanded_statuses: list[str] = []
-        for raw_st in status.split(","):
-            st = raw_st.strip()
-            if not st or st == "all":
-                continue
-            if st == "active":
-                expanded_statuses.extend(["upcoming", "ongoing"])
-            elif st == "other":
-                expanded_statuses.extend(["withdrawn", "suspended", "ended", "unknown"])
-            else:
-                expanded_statuses.append(st)
-        unique_statuses = list(dict.fromkeys(expanded_statuses))
+        unique_statuses = expand_status_filter(status)
         if len(unique_statuses) == 1:
             where_clauses.append("status = ?")
             sql_params.append(unique_statuses[0])
@@ -271,6 +296,12 @@ def _build_items_where(params: dict[str, list[str]]) -> tuple[str, list[Any]]:
         where_clauses.append("detail_fetched_at IS NULL")
     if missing_metric or detail_state == "missing_metric":
         where_clauses.append("(area_sqm IS NULL OR unit_price IS NULL)")
+    if watched_only:
+        where_clauses.append(
+            "property_id IN (SELECT property_id FROM watched_properties)"
+            if has_watched_table
+            else "1=0"
+        )
     if max_discount is not None:
         where_clauses.append("discount_rate IS NOT NULL AND discount_rate <= ?")
         sql_params.append(max_discount)
@@ -282,7 +313,7 @@ def _query_items(db: AuctionDB, params: dict[str, list[str]]) -> dict[str, Any]:
     sort_key = _first_param(params, "sort", "end_time_desc")
     page = _parse_int(_first_param(params, "page"), 1, minimum=1)
     page_size = _parse_int(_first_param(params, "page_size"), 20, minimum=1, maximum=200)
-    where_sql, sql_params = _build_items_where(params)
+    where_sql, sql_params = _build_items_where(params, has_watched_table=db.has_watched_table())
     order_sql = _SORT_SQL_MAP.get(sort_key, _SORT_SQL_MAP["end_time_desc"])
 
     total = int(
@@ -304,11 +335,13 @@ def _query_items(db: AuctionDB, params: dict[str, list[str]]) -> dict[str, Any]:
         sql_params + [page_size, offset],
     ).fetchall()
 
+    items = [_row_with_tags(r) for r in rows]
+    _attach_watch_info(db, items)
     return {
         "total": total,
         "page": page,
         "page_size": page_size,
-        "items": [_row_with_tags(r) for r in rows],
+        "items": items,
     }
 
 
@@ -326,6 +359,7 @@ def _query_item_detail(db: AuctionDB, round_id: int) -> dict[str, Any] | None:
         return None
 
     item = _row_with_tags(row)
+    _attach_watch_info(db, [item])
     related_rows = db.conn.execute(
         """
         SELECT
@@ -1217,7 +1251,18 @@ class _FphRequestHandler(BaseHTTPRequestHandler):
                         **b_filters,
                         limit=limit,
                     )
+                    _attach_watch_info(db, rows)
                 self._send_json(HTTPStatus.OK, {"rows": rows})
+                return
+
+            if path == "/api/watchlist":
+                q = _first_param(params, "q")
+                status = _joined_param(params, "status") or "all"
+                city = _first_param(params, "city")
+                sort = _first_param(params, "sort", "watched_desc")
+                with AuctionDB(self.server.app_config.storage.db_path) as db:
+                    items = db.list_watched_properties(q=q, status=status, city=city, sort=sort)
+                self._send_json(HTTPStatus.OK, {"total": len(items), "items": items})
                 return
 
             if path == "/api/sync-runs":
@@ -1305,19 +1350,48 @@ class _FphRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON 请求体必须是对象")
         return data
 
-    def _validate_post_request(self) -> None:
-        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-        if content_type != "application/json":
-            raise PermissionError("POST 请求必须使用 Content-Type: application/json")
+    def _validate_write_request(self, *, require_json: bool = True) -> None:
+        if require_json:
+            content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                raise PermissionError("写操作请求必须使用 Content-Type: application/json")
         host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            raise PermissionError("缺少 Host 请求头")
         origin = (self.headers.get("Origin") or "").strip()
         if origin:
-            if origin == "null" or urlsplit(origin).netloc.lower() != host:
+            parsed_origin = urlsplit(origin)
+            if (
+                origin == "null"
+                or parsed_origin.scheme.lower() not in {"http", "https"}
+                or parsed_origin.netloc.lower() != host
+            ):
                 raise PermissionError("拒绝跨站 Origin 请求")
             return
         referer = (self.headers.get("Referer") or "").strip()
-        if referer and urlsplit(referer).netloc.lower() != host:
-            raise PermissionError("拒绝跨站 Referer 请求")
+        if referer:
+            parsed_referer = urlsplit(referer)
+            if (
+                parsed_referer.scheme.lower() not in {"http", "https"}
+                or parsed_referer.netloc.lower() != host
+            ):
+                raise PermissionError("拒绝跨站 Referer 请求")
+
+    def _validate_post_request(self) -> None:
+        self._validate_write_request(require_json=True)
+
+    def _handle_write_error(self, method: str, path: str, exc: Exception) -> None:
+        if isinstance(exc, PermissionError):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+        elif isinstance(exc, LookupError):
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+        elif isinstance(exc, JobConflictError):
+            self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+        elif isinstance(exc, ValueError):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        else:  # pragma: no cover - defensive fallback
+            logger.exception("处理 %s 请求失败 path=%s", method, path)
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"服务端内部错误: {exc}"})
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler naming
         path = urlsplit(self.path).path
@@ -1396,16 +1470,79 @@ class _FphRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.ACCEPTED, snap)
                 return
 
+            if path == "/api/watchlist":
+                payload = self._read_json_body()
+                property_id = _parse_positive_int(payload.get("property_id"), "property_id")
+                note = payload["note"] if "note" in payload else UNSET
+                target_price = payload["target_price"] if "target_price" in payload else UNSET
+                with AuctionDB(self.server.app_config.storage.db_path) as db:
+                    record = db.watch_property(
+                        property_id,
+                        note=note,
+                        target_price=target_price,
+                    )
+                    watched_count = db.count_watched_properties()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"watched": True, **record, "watched_count": watched_count},
+                )
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"未知路径: {path}"})
-        except PermissionError as exc:
-            self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
-        except JobConflictError as exc:
-            self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
-        except ValueError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-        except Exception as exc:  # pragma: no cover - defensive fallback
-            logger.exception("处理 POST 请求失败 path=%s", path)
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"服务端内部错误: {exc}"})
+        except Exception as exc:
+            self._handle_write_error("POST", path, exc)
+
+    def do_PATCH(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler naming
+        path = urlsplit(self.path).path
+        try:
+            self._validate_write_request(require_json=True)
+            if path.startswith("/api/watchlist/"):
+                raw_id = path[len("/api/watchlist/") :].strip("/")
+                property_id = _parse_positive_int(raw_id, "property_id")
+                payload = self._read_json_body()
+                note = payload["note"] if "note" in payload else UNSET
+                target_price = payload["target_price"] if "target_price" in payload else UNSET
+                with AuctionDB(self.server.app_config.storage.db_path) as db:
+                    record = db.update_watch_property(
+                        property_id,
+                        note=note,
+                        target_price=target_price,
+                    )
+                    watched_count = db.count_watched_properties()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"watched": True, **record, "watched_count": watched_count},
+                )
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"未知路径: {path}"})
+        except Exception as exc:
+            self._handle_write_error("PATCH", path, exc)
+
+    def do_DELETE(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler naming
+        path = urlsplit(self.path).path
+        try:
+            self._validate_write_request(require_json=False)
+            if path.startswith("/api/watchlist/"):
+                raw_id = path[len("/api/watchlist/") :].strip("/")
+                property_id = _parse_positive_int(raw_id, "property_id")
+                with AuctionDB(self.server.app_config.storage.db_path) as db:
+                    removed = db.unwatch_property(property_id)
+                    watched_count = db.count_watched_properties()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "watched": False,
+                        "property_id": property_id,
+                        "removed": removed,
+                        "watched_count": watched_count,
+                    },
+                )
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"未知路径: {path}"})
+        except Exception as exc:
+            self._handle_write_error("DELETE", path, exc)
 
 
 def create_web_server(

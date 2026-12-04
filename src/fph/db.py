@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections.abc import Sequence
 from datetime import datetime, timezone, timedelta
@@ -18,6 +19,18 @@ from fph.normalizer import (
 )
 
 CN_TZ = timezone(timedelta(hours=8))
+UNSET = object()
+_MAX_WATCH_NOTE_LEN = 2000
+_MAX_TARGET_PRICE = 1e12
+
+_WATCH_SORT_SQL_MAP: dict[str, str] = {
+    "watched_desc": "watched_at DESC, round_id DESC",
+    "end_time_asc": "CASE WHEN COALESCE(end_time, start_time) IS NULL THEN 1 ELSE 0 END, COALESCE(end_time, start_time) ASC, round_id DESC",
+    "end_time_desc": "COALESCE(end_time, start_time, last_seen_at) DESC, round_id DESC",
+    "price_asc": "CASE WHEN COALESCE(current_price, initial_price) IS NULL THEN 1 ELSE 0 END, COALESCE(current_price, initial_price) ASC, round_id DESC",
+    "price_desc": "CASE WHEN COALESCE(current_price, initial_price) IS NULL THEN 1 ELSE 0 END, COALESCE(current_price, initial_price) DESC, round_id DESC",
+    "discount_asc": "CASE WHEN discount_rate IS NULL THEN 1 ELSE 0 END, discount_rate ASC, round_id DESC",
+}
 
 _AUCTION_ROUNDS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("detail_attempts", "INTEGER NOT NULL DEFAULT 0"),
@@ -138,6 +151,17 @@ CREATE TABLE IF NOT EXISTS sync_checkpoints (
     UNIQUE(provider, region_name, scope)
 );
 
+CREATE TABLE IF NOT EXISTS watched_properties (
+    property_id INTEGER PRIMARY KEY REFERENCES properties(id) ON DELETE CASCADE,
+    note TEXT NOT NULL DEFAULT '',
+    target_price REAL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_watched_created
+    ON watched_properties (created_at DESC);
+
 CREATE VIEW IF NOT EXISTS v_auction_full AS
 SELECT
     r.id AS round_id,
@@ -247,6 +271,51 @@ def build_district_filter(district: str | None) -> tuple[str, list[str]] | None:
         return "district LIKE ? ESCAPE '\\'", [f"%{escape_like(vals[0])}%"]
     clauses = " OR ".join("district LIKE ? ESCAPE '\\'" for _ in vals)
     return f"({clauses})", [f"%{escape_like(v)}%" for v in vals]
+
+
+def expand_status_filter(status: str | None) -> list[str]:
+    """Expand comma-separated status filter tokens including active/other aliases."""
+    if not status or status == "all":
+        return []
+    expanded: list[str] = []
+    for raw_st in str(status).split(","):
+        st = raw_st.strip()
+        if not st or st == "all":
+            continue
+        if st == "active":
+            expanded.extend(["upcoming", "ongoing"])
+        elif st == "other":
+            expanded.extend(["withdrawn", "suspended", "ended", "unknown"])
+        else:
+            expanded.append(st)
+    return list(dict.fromkeys(expanded))
+
+
+def normalize_target_price(val: Any) -> float | None:
+    """Validate and coerce an optional target price (yuan) to float or None."""
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return None
+    if isinstance(val, bool):
+        raise ValueError("心理最高价必须是数字")
+    try:
+        num = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("心理最高价必须是数字") from exc
+    if not math.isfinite(num) or num < 0 or num > _MAX_TARGET_PRICE:
+        raise ValueError("心理最高价必须是 0 到 1e12 之间的有限数字")
+    return round(num, 2)
+
+
+def normalize_watch_note(val: Any) -> str:
+    """Validate and normalize an optional watch note string."""
+    if val is None:
+        return ""
+    if not isinstance(val, str):
+        raise ValueError("个人备注必须是字符串")
+    text = val.strip()
+    if len(text) > _MAX_WATCH_NOTE_LEN:
+        raise ValueError(f"个人备注长度不能超过 {_MAX_WATCH_NOTE_LEN} 个字符")
+    return text
 
 
 class AuctionDB:
@@ -1178,11 +1247,23 @@ class AuctionDB:
             """
         ).fetchall()
 
+        watched_prop_ids = (
+            {
+                int(r["property_id"])
+                for r in self.conn.execute("SELECT property_id FROM watched_properties").fetchall()
+            }
+            if self._has_table("watched_properties")
+            else set()
+        )
         expired_ids: set[int] = set()
         non_target_ids: set[int] = set()
+        protected_watched_rounds = 0
 
         for row in rows:
             rid = int(row["id"])
+            pid = int(row["property_id"])
+            hit_expired = False
+            hit_non_target = False
             if min_date:
                 ref_dt = row["end_time"] or row["start_time"]
                 if (
@@ -1190,12 +1271,22 @@ class AuctionDB:
                     and ref_dt is not None
                     and ref_dt < min_date
                 ):
-                    expired_ids.add(rid)
+                    hit_expired = True
 
             if allowed_types:
                 eff_type = self._classify_round_property_type(row)
                 if eff_type not in allowed_types:
-                    non_target_ids.add(rid)
+                    hit_non_target = True
+
+            if pid in watched_prop_ids:
+                if hit_expired or hit_non_target:
+                    protected_watched_rounds += 1
+                continue
+
+            if hit_expired:
+                expired_ids.add(rid)
+            if hit_non_target:
+                non_target_ids.add(rid)
 
         delete_ids = expired_ids | non_target_ids
 
@@ -1205,7 +1296,7 @@ class AuctionDB:
         kept_prop_ids = {
             int(row["property_id"]) for row in rows if int(row["id"]) not in delete_ids
         }
-        orphan_prop_ids = all_prop_ids - kept_prop_ids
+        orphan_prop_ids = all_prop_ids - kept_prop_ids - watched_prop_ids
 
         captcha_reset_ids: set[int] = set()
         revocation_fix_ids: set[int] = set()
@@ -1267,7 +1358,7 @@ class AuctionDB:
                 self.conn.rollback()
                 raise
 
-        return {
+        result: dict[str, Any] = {
             "expired_rounds": len(expired_ids),
             "non_target_type_rounds": len(non_target_ids),
             "total_delete_rounds": len(delete_ids),
@@ -1276,6 +1367,9 @@ class AuctionDB:
             "revocation_fixed_rounds": len(revocation_fix_ids),
             "dry_run": dry_run,
         }
+        if protected_watched_rounds > 0:
+            result["protected_watched_rounds"] = protected_watched_rounds
+        return result
 
     def recompute_missing_areas(self) -> dict[str, int]:
         """Re-extract missing area_sqm from stored texts and backfill unit_price locally."""
@@ -1328,3 +1422,280 @@ class AuctionDB:
         if areas_filled or unit_prices_filled:
             self.conn.commit()
         return {"areas_filled": areas_filled, "unit_prices_filled": unit_prices_filled}
+
+    def _has_table(self, table_name: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+            (table_name,),
+        ).fetchone()
+        return row is not None
+
+    def _fetch_watch_row(self, property_id: int) -> dict[str, Any] | None:
+        if not self._has_table("watched_properties"):
+            return None
+        row = self.conn.execute(
+            """
+            SELECT property_id, note, target_price, created_at, updated_at
+            FROM watched_properties
+            WHERE property_id = ?
+            """,
+            (int(property_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "property_id": int(row["property_id"]),
+            "note": str(row["note"] or ""),
+            "target_price": row["target_price"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def has_watched_table(self) -> bool:
+        """Public check for whether watched_properties exists (read-only legacy DB safe)."""
+        return self._has_table("watched_properties")
+
+    def watch_property(
+        self,
+        property_id: int,
+        *,
+        note: Any = UNSET,
+        target_price: Any = UNSET,
+    ) -> dict[str, Any]:
+        """Follow a property (cross-round) using atomic SQLite UPSERT."""
+        pid = int(property_id)
+        prop_exists = self.conn.execute(
+            "SELECT 1 FROM properties WHERE id = ? LIMIT 1",
+            (pid,),
+        ).fetchone()
+        if prop_exists is None:
+            raise LookupError(f"未找到房产 property_id={pid}")
+
+        clean_note = UNSET if note is UNSET else normalize_watch_note(note)
+        clean_target = UNSET if target_price is UNSET else normalize_target_price(target_price)
+        ts = now_str()
+
+        if clean_note is UNSET and clean_target is UNSET:
+            self.conn.execute(
+                """
+                INSERT OR IGNORE INTO watched_properties (property_id, note, target_price, created_at, updated_at)
+                VALUES (?, '', NULL, ?, ?)
+                """,
+                (pid, ts, ts),
+            )
+        elif clean_note is not UNSET and clean_target is not UNSET:
+            self.conn.execute(
+                """
+                INSERT INTO watched_properties (property_id, note, target_price, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(property_id) DO UPDATE SET
+                    note = excluded.note,
+                    target_price = excluded.target_price,
+                    updated_at = excluded.updated_at
+                """,
+                (pid, clean_note, clean_target, ts, ts),
+            )
+        elif clean_note is not UNSET:
+            self.conn.execute(
+                """
+                INSERT INTO watched_properties (property_id, note, target_price, created_at, updated_at)
+                VALUES (?, ?, NULL, ?, ?)
+                ON CONFLICT(property_id) DO UPDATE SET
+                    note = excluded.note,
+                    updated_at = excluded.updated_at
+                """,
+                (pid, clean_note, ts, ts),
+            )
+        else:
+            self.conn.execute(
+                """
+                INSERT INTO watched_properties (property_id, note, target_price, created_at, updated_at)
+                VALUES (?, '', ?, ?, ?)
+                ON CONFLICT(property_id) DO UPDATE SET
+                    target_price = excluded.target_price,
+                    updated_at = excluded.updated_at
+                """,
+                (pid, clean_target, ts, ts),
+            )
+        self.conn.commit()
+        return self._fetch_watch_row(pid)  # type: ignore[return-value]
+
+    def update_watch_property(
+        self,
+        property_id: int,
+        *,
+        note: Any = UNSET,
+        target_price: Any = UNSET,
+    ) -> dict[str, Any]:
+        """Update note and/or target_price for an already watched property."""
+        pid = int(property_id)
+        existing = self._fetch_watch_row(pid)
+        if existing is None:
+            raise LookupError(f"该房产尚未关注 property_id={pid}")
+
+        new_note = existing["note"] if note is UNSET else normalize_watch_note(note)
+        new_target = (
+            existing["target_price"]
+            if target_price is UNSET
+            else normalize_target_price(target_price)
+        )
+        ts = now_str()
+        self.conn.execute(
+            """
+            UPDATE watched_properties
+            SET note = ?, target_price = ?, updated_at = ?
+            WHERE property_id = ?
+            """,
+            (new_note, new_target, ts, pid),
+        )
+        self.conn.commit()
+        return self._fetch_watch_row(pid)  # type: ignore[return-value]
+
+    def unwatch_property(self, property_id: int) -> bool:
+        """Remove a property from watched_properties without deleting auction records."""
+        if not self._has_table("watched_properties"):
+            return False
+        cur = self.conn.execute(
+            "DELETE FROM watched_properties WHERE property_id = ?",
+            (int(property_id),),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def count_watched_properties(self) -> int:
+        if not self._has_table("watched_properties"):
+            return 0
+        row = self.conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM watched_properties w
+            WHERE EXISTS (
+                SELECT 1 FROM auction_rounds r WHERE r.property_id = w.property_id
+            )
+            """
+        ).fetchone()
+        return int(row[0] or 0) if row is not None else 0
+
+    def get_watch_map(
+        self, property_ids: Sequence[int] | None = None
+    ) -> dict[int, dict[str, Any]]:
+        """Return watch metadata keyed by property_id."""
+        if not self._has_table("watched_properties"):
+            return {}
+        rows: list[sqlite3.Row] = []
+        if property_ids is None:
+            rows = self.conn.execute(
+                "SELECT property_id, note, target_price, created_at, updated_at FROM watched_properties"
+            ).fetchall()
+        else:
+            unique_ids = sorted({int(pid) for pid in property_ids if pid is not None})
+            if not unique_ids:
+                return {}
+            for chunk in _iter_chunks(unique_ids):
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(
+                    self.conn.execute(
+                        f"""
+                        SELECT property_id, note, target_price, created_at, updated_at
+                        FROM watched_properties
+                        WHERE property_id IN ({placeholders})
+                        """,
+                        chunk,
+                    ).fetchall()
+                )
+        return {
+            int(r["property_id"]): {
+                "note": str(r["note"] or ""),
+                "target_price": r["target_price"],
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        }
+
+    def list_watched_properties(
+        self,
+        *,
+        q: str = "",
+        status: str = "all",
+        city: str = "",
+        sort: str = "watched_desc",
+    ) -> list[dict[str, Any]]:
+        """Return watched properties deduplicated by property_id using each property's latest round."""
+        if not self._has_table("watched_properties"):
+            return []
+
+        where_clauses = ["rn = 1"]
+        sql_params: list[Any] = []
+
+        if q and q.strip():
+            like_q = f"%{escape_like(q.strip())}%"
+            where_clauses.append(
+                "(title LIKE ? ESCAPE '\\' OR address LIKE ? ESCAPE '\\' OR community_name LIKE ? ESCAPE '\\' "
+                "OR court_name LIKE ? ESCAPE '\\' OR item_id LIKE ? ESCAPE '\\' OR watch_note LIKE ? ESCAPE '\\')"
+            )
+            sql_params.extend([like_q] * 6)
+
+        if city and city.strip():
+            where_clauses.append("city LIKE ? ESCAPE '\\'")
+            sql_params.append(f"%{escape_like(city.strip().replace('市', ''))}%")
+
+        status_vals = expand_status_filter(status)
+        if len(status_vals) == 1:
+            where_clauses.append("status = ?")
+            sql_params.append(status_vals[0])
+        elif status_vals:
+            placeholders = ",".join("?" for _ in status_vals)
+            where_clauses.append(f"status IN ({placeholders})")
+            sql_params.extend(status_vals)
+
+        order_sql = _WATCH_SORT_SQL_MAP.get(sort, _WATCH_SORT_SQL_MAP["watched_desc"])
+        sql = f"""
+        WITH ranked AS (
+            SELECT
+                v.*,
+                w.note AS watch_note,
+                w.target_price AS watch_target_price,
+                w.created_at AS watched_at,
+                w.updated_at AS watch_updated_at,
+                ROW_NUMBER() OVER (
+                    PARTITION BY v.property_id
+                    ORDER BY
+                        CASE v.status WHEN 'ongoing' THEN 0 WHEN 'upcoming' THEN 1 ELSE 2 END ASC,
+                        COALESCE(v.end_time, v.start_time, v.last_seen_at) DESC,
+                        v.round_id DESC
+                ) AS rn
+            FROM v_auction_full v
+            JOIN watched_properties w ON w.property_id = v.property_id
+        )
+        SELECT *
+        FROM ranked
+        WHERE {' AND '.join(where_clauses)}
+        ORDER BY {order_sql}
+        """
+        rows = self.conn.execute(sql, sql_params).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item.pop("rn", None)
+            raw_tags = item.pop("risk_tags_json", "[]")
+            try:
+                parsed = json.loads(raw_tags or "[]")
+                item["risk_tags"] = parsed if isinstance(parsed, list) else []
+            except json.JSONDecodeError:
+                item["risk_tags"] = []
+            item["is_watched"] = True
+            item["watch_note"] = str(item.get("watch_note") or "")
+            ref_price = (
+                item.get("current_price")
+                if item.get("current_price") is not None
+                else item.get("initial_price")
+            )
+            target = item.get("watch_target_price")
+            item["price_vs_target"] = (
+                round(float(ref_price) - float(target), 2)
+                if ref_price is not None and target is not None
+                else None
+            )
+            result.append(item)
+        return result

@@ -335,6 +335,8 @@ def _cmd_cleanup(args: argparse.Namespace) -> int:
     print(f"  {action_prefix}删孤立标的物: {result['orphan_properties']} 套")
     print(f"  {action_prefix}重置滑块污染详情: {result['captcha_reset_rounds']} 条")
     print(f"  {action_prefix}修复撤拍(revocation)状态: {result['revocation_fixed_rounds']} 条")
+    if result.get("protected_watched_rounds"):
+        print(f"  已关注保护免删轮次: {result['protected_watched_rounds']} 条")
     if is_dry_run:
         print("提示: 当前为预览模式，未修改数据库；确认无误后去掉 --dry-run 执行实际清理。")
     else:

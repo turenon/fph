@@ -125,6 +125,9 @@ def find_bargain_candidates(
 
     sql = f"""
     SELECT
+        round_id,
+        property_id,
+        platform,
         city,
         district,
         community_name,
