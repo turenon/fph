@@ -1171,6 +1171,23 @@ class _FphRequestHandler(BaseHTTPRequestHandler):
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("web %s - %s", self.address_string(), format % args)
 
+    def _drain_unread_body(self) -> None:
+        if getattr(self, "_body_consumed", False):
+            return
+        self._body_consumed = True
+        if self.command not in {"POST", "PATCH", "PUT", "DELETE"}:
+            return
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError:
+            return
+        if 0 < length <= 65536:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                pass
+
     def _send_bytes(
         self,
         status: int,
@@ -1178,6 +1195,7 @@ class _FphRequestHandler(BaseHTTPRequestHandler):
         content_type: str,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        self._drain_unread_body()
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -1338,10 +1356,12 @@ class _FphRequestHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             raise ValueError("无效的 Content-Length") from exc
         if length <= 0:
+            self._body_consumed = True
             return {}
         if length > 1024 * 1024:
             raise ValueError("请求体过大")
         raw_bytes = self.rfile.read(length)
+        self._body_consumed = True
         try:
             data = json.loads(raw_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:

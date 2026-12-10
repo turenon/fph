@@ -60,7 +60,8 @@ globalThis.taskSpace = async () => ({{
 }});
 """
     proc = subprocess.run(
-        ["node", "-e", harness + "\n" + script],
+        ["node"],
+        input=harness + "\n" + script,
         text=True,
         encoding="utf-8",
         capture_output=True,
@@ -673,7 +674,7 @@ class TaobaoEgoAndPipelineTest(unittest.TestCase):
                     },
                     {
                         "id": "2001",
-                        "title": "福州市鼓楼区某小区1幢101住宅",
+                        "title": "龙岩市新罗区某小区1幢101住宅",
                         "url": "//sf-item.taobao.com/sf_item/2001.htm",
                         "status": "done",
                         "initialPrice": 500000,
@@ -682,7 +683,7 @@ class TaobaoEgoAndPipelineTest(unittest.TestCase):
                     },
                     {
                         "id": "2002",
-                        "title": "福州市鼓楼区某小区2幢202住宅",
+                        "title": "龙岩市新罗区某小区2幢202住宅",
                         "url": "//sf-item.taobao.com/sf_item/2002.htm",
                         "status": "done",
                         "initialPrice": 400000,
@@ -758,6 +759,56 @@ class TaobaoEgoAndPipelineTest(unittest.TestCase):
                 ).fetchone()
                 self.assertIsNone(cleaned["initial_price"])
                 self.assertEqual(cleaned["current_price"], 880000.0)
+
+    def test_taobao_cross_city_full_page_filter_protects_backfill_checkpoint(self) -> None:
+        from fph.config import AppConfig, StorageConfig
+        from fph.pipeline import SyncPipeline
+
+        def contaminated_runner(_cmd, _script, _timeout):
+            payload = {
+                "authRequired": False,
+                "currentUrl": "https://sf.taobao.com/list/50025969__2.htm",
+                "pageTitle": "已结束",
+                "bodyText": "",
+                "extractor": "sf-item-list-data",
+                "totalPages": 10,
+                "hasNext": True,
+                "items": [
+                    {
+                        "id": "888001",
+                        "title": "龙岩市新罗区某小区1幢101住宅",
+                        "url": "//sf-item.taobao.com/sf_item/888001.htm",
+                        "status": "done",
+                        "initialPrice": 500000,
+                        "currentPrice": 550000,
+                        "bidCount": 3,
+                    }
+                ],
+            }
+            return 0, f"{MARKER_START}{json.dumps(payload, ensure_ascii=False)}{MARKER_END}", ""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "cross_city.db"
+            reg = RegionConfig(name="福州市-住宅", province="福建", city="福州", status_scopes=["ended"])
+            cfg = AppConfig(
+                storage=StorageConfig(db_path=db_path),
+                provider=ProviderConfig(min_delay_seconds=0, max_delay_seconds=0),
+                regions=[reg],
+            )
+            prov = TaobaoEgoProvider(cfg.provider, runner=contaminated_runner)
+            page_res = prov.fetch_list_page(reg, "2", 1)
+            self.assertEqual(page_res.items, [])
+            self.assertEqual(page_res.skipped_cross_city, 1)
+
+            with AuctionDB(db_path) as db:
+                pipeline = SyncPipeline(cfg, db, providers={"taobao_ego": prov}, sleep_fn=lambda _: None)
+                summaries = pipeline.run_full_cycle(enrich_details=False, refresh_ended=False)
+                self.assertEqual(len(summaries), 1)
+                self.assertEqual(summaries[0].status, "error")
+                self.assertIn("跨城串页", summaries[0].message)
+                # Backfill checkpoint MUST NOT be marked completed
+                cp = db.get_checkpoint("taobao", "福州市-住宅", "ended:2")
+                self.assertTrue(cp is None or not cp["backfill_completed"])
 
 
 if __name__ == "__main__":

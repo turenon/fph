@@ -2,13 +2,22 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 import re
 from typing import Any
 from urllib.parse import urlsplit
 
 from fph.config import ProviderConfig, RegionConfig
 from fph.models import RawAuctionDetail, RawAuctionItem
-from fph.normalizer import normalize_datetime, normalize_stage, normalize_status, parse_price_yuan
+from fph.normalizer import (
+    extract_consult_price,
+    extract_consult_price_from_raw,
+    infer_city_from_text,
+    normalize_datetime,
+    normalize_stage,
+    normalize_status,
+    parse_price_yuan,
+)
 from fph.providers.base import AuctionProvider, AuthRequiredError, PageResult, ProviderError
 from fph.providers.ego_runtime import (
     MARKER_END,
@@ -19,6 +28,8 @@ from fph.providers.ego_runtime import (
     _to_int,
 )
 from fph.providers.taobao_urls import build_list_url, expand_status_queries as _expand_taobao_status_queries
+
+logger = logging.getLogger(__name__)
 
 _CAPTCHA_RISK_RE = re.compile(
     r"拖动下方滑块|请按住滑块|滑动验证|滑块验证|完成验证|通过验证以确保正常访问|baxia|punish|x5sec",
@@ -136,6 +147,13 @@ async function run() {{
         try {{
           const parsed = JSON.parse(jsonEl.textContent.trim());
           const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.data) ? parsed.data : []);
+          const firstPos = (...vals) => {{
+            for (const v of vals) {{
+              const n = Number(v);
+              if (Number.isFinite(n) && n > 0) return v;
+            }}
+            return null;
+          }};
           items = list.map((it) => ({{
             id: String(it.id || it.itemId || ''),
             title: String(it.title || ''),
@@ -144,7 +162,7 @@ async function run() {{
             stage: String(it.stage || (it.sellOff ? '变卖' : '') || it.title || ''),
             initialPrice: it.initialPrice ?? null,
             currentPrice: it.currentPrice ?? null,
-            consultPrice: it.consultPrice ?? it.marketPrice ?? null,
+            consultPrice: firstPos(it.consultPrice, it.marketPrice),
             depositPrice: it.depositPrice ?? null,
             bidCount: it.bidCount ?? null,
             applyCount: it.applyCount ?? null,
@@ -363,7 +381,7 @@ async function run() {{
       status: pickHead(/(拍卖已成交|已成交|本场已流拍|已流拍|正在进行|即将开始|已撤回|已撤拍|撤拍|已中止|已结束)/) || '',
       currentPrice: pickHead(/(?:成交价|当前价|变卖价)[：:\\s]*[¥￥]?([0-9.,]+\\s*[万亿]?)/),
       initialPrice: pickHead(/起\\s*拍\\s*价[：:\\s]*[¥￥]?([0-9.,]+\\s*[万亿]?)/),
-      consultPrice: pickHead(/(?:评\\s*估\\s*价|市\\s*场\\s*价)[：:\\s]*[¥￥]?([0-9.,]+\\s*[万亿]?)/),
+      consultPrice: pickHead(/(?:评\\s*估\\s*价|市\\s*场\\s*价|网\\s*络\\s*询\\s*价)[：:\\s]*[¥￥]?([0-9.,]+\\s*[万亿]?)/),
       depositPrice: pickHead(/保\\s*证\\s*金[：:\\s]*[¥￥]?([0-9.,]+\\s*[万亿]?)/),
       bidCount: pickHead(/(\\d+)\\s*次出价/) || pickHead(/出价记录\\s*[（(](\\d+)[）)]/),
       applyCount: pickHead(/(\\d+)\\s*人报名/),
@@ -470,6 +488,7 @@ class TaobaoEgoProvider(AuctionProvider):
             raise ProviderError("淘宝列表页 #sf-item-list-data JSON 解析失败")
 
         items: list[RawAuctionItem] = []
+        skipped_cross_city = 0
         for raw in data.get("items") or []:
             item_url = _normalize_item_url(str(raw.get("url") or ""))
             item_id = str(raw.get("id") or _extract_item_id_from_url(item_url)).strip()
@@ -506,6 +525,21 @@ class TaobaoEgoProvider(AuctionProvider):
                 # transaction price as starting price until detail fetch.
                 initial_price = None
 
+            item_address = _clean_text(raw.get("address"))
+            expected_city = region.city.replace("市", "").strip()
+            inferred_city = infer_city_from_text(f"{item_address} {title}", fallback_city=expected_city)
+            if expected_city and inferred_city and inferred_city != expected_city:
+                skipped_cross_city += 1
+                logger.warning(
+                    "跳过跨城串页淘宝条目: region=%s(%s), inferred_city=%s, item_id=%s, title=%s",
+                    region.name,
+                    expected_city,
+                    inferred_city,
+                    item_id,
+                    title[:60],
+                )
+                continue
+
             items.append(
                 RawAuctionItem(
                     platform=self.platform,
@@ -518,7 +552,7 @@ class TaobaoEgoProvider(AuctionProvider):
                     status=normalize_status(raw_status, bid_count=bid_count),
                     initial_price=initial_price,
                     current_price=current_price,
-                    consult_price=parse_price_yuan(raw.get("consultPrice")),
+                    consult_price=parse_price_yuan(raw.get("consultPrice")) or extract_consult_price_from_raw(raw_payload),
                     deposit_price=parse_price_yuan(raw.get("depositPrice")),
                     bid_count=bid_count,
                     apply_count=_to_int(raw.get("applyCount")),
@@ -526,7 +560,7 @@ class TaobaoEgoProvider(AuctionProvider):
                     start_time=normalize_datetime(raw.get("start")),
                     end_time=normalize_datetime(raw.get("end")),
                     court_name=_clean_text(raw.get("courtName")),
-                    address=_clean_text(raw.get("address")),
+                    address=item_address,
                     category_hint=region.category,
                     raw_payload=raw_payload,
                 )
@@ -544,6 +578,7 @@ class TaobaoEgoProvider(AuctionProvider):
             has_next=has_next,
             source_url=str(data.get("currentUrl") or url),
             extractor=str(data.get("extractor") or "unknown"),
+            skipped_cross_city=skipped_cross_city,
         )
 
     def fetch_detail(self, item_id: str, url: str) -> RawAuctionDetail:
@@ -562,6 +597,20 @@ class TaobaoEgoProvider(AuctionProvider):
         )
         bid_count = _to_int(data.get("bidCount"))
         detail_title = _clean_text(data.get("title"))
+        notice_text = str(data.get("noticeText") or "").strip()
+        survey_text = str(data.get("surveyText") or "").strip()
+        initial_price = parse_price_yuan(data.get("initialPrice"))
+        current_price = parse_price_yuan(data.get("currentPrice"))
+        ref_price = initial_price or current_price
+        head_consult = parse_price_yuan(data.get("consultPrice"))
+        if head_consult is not None and ref_price is not None and ref_price > 0:
+            min_ratio = 0.5 if initial_price is not None else 0.25
+            if head_consult < ref_price * min_ratio or head_consult > ref_price * 10.0:
+                head_consult = None
+        consult_price = head_consult or extract_consult_price(
+            f"{notice_text}\n{survey_text}",
+            reference_price=ref_price,
+        )
         return RawAuctionDetail(
             platform=self.platform,
             item_id=item_id,
@@ -569,16 +618,16 @@ class TaobaoEgoProvider(AuctionProvider):
             title=detail_title,
             stage=normalize_stage(_clean_text(data.get("stage")), detail_title),
             status=normalize_status(str(data.get("status") or ""), bid_count=bid_count),
-            current_price=parse_price_yuan(data.get("currentPrice")),
-            initial_price=parse_price_yuan(data.get("initialPrice")),
-            consult_price=parse_price_yuan(data.get("consultPrice")),
+            current_price=current_price,
+            initial_price=initial_price,
+            consult_price=consult_price,
             deposit_price=parse_price_yuan(data.get("depositPrice")),
             bid_count=bid_count,
             apply_count=_to_int(data.get("applyCount")),
             watch_count=_to_int(data.get("watchCount")),
             court_name=_clean_text(data.get("courtName")),
             address=_clean_text(data.get("address")),
-            notice_text=str(data.get("noticeText") or "").strip(),
-            survey_text=str(data.get("surveyText") or "").strip(),
+            notice_text=notice_text,
+            survey_text=survey_text,
             raw_payload=data,
         )

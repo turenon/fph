@@ -28,6 +28,7 @@ class PageResult:
     has_next: bool = False
     source_url: str = ""
     extractor: str = ""
+    skipped_cross_city: int = 0
 
 
 class AuctionProvider(ABC):

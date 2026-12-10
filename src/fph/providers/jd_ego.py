@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
 from urllib.parse import urlsplit
@@ -9,7 +10,10 @@ from fph.config import ProviderConfig, RegionConfig
 from fph.models import RawAuctionDetail, RawAuctionItem
 from fph.normalizer import (
     extract_area_sqm,
+    extract_consult_price,
+    extract_consult_price_from_raw,
     extract_district,
+    infer_city_from_text,
     normalize_datetime,
     normalize_stage,
     normalize_status,
@@ -30,6 +34,9 @@ from fph.providers.jd_urls import (
     expand_jd_status_queries,
     resolve_jd_category_id,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 def _normalize_jd_item_url(url: str, item_id: str = "") -> str:
@@ -278,6 +285,13 @@ async function run() {{
             ? "一拍"
             : "";
 
+      const firstPos = (...vals) => {{
+        for (const v of vals) {{
+          const n = Number(v);
+          if (Number.isFinite(n) && n > 0) return v;
+        }}
+        return null;
+      }};
       items.push({{
         id: paimaiId,
         title: String(d.title || "").trim(),
@@ -286,7 +300,7 @@ async function run() {{
         stage: badgeText || labelStage || String(d.title || ""),
         initialPrice: rt.startPrice ?? d.startPrice ?? null,
         currentPrice: rt.currentPrice ?? d.currentPrice ?? null,
-        consultPrice: d.assessmentPrice ?? d.marketPrice ?? null,
+        consultPrice: firstPos(d.assessmentPrice, d.marketPrice, rt.assessmentPrice, rt.marketPrice),
         depositPrice: null,
         bidCount: rt.bidCount ?? d.bidCount ?? null,
         applyCount: null,
@@ -554,7 +568,7 @@ async function run() {{
       status: pickHead(/(竞价成功|拍卖已成交|已成交|本场已流拍|已流拍|流标|正在进行|进行中|拍卖中|即将开始|即将开拍|预告中|已撤回|已下架|已中止|已暂缓|已暂停|已结束)/) || "",
       currentPrice: pickHead(/(?:成交价|当前价|变卖价)[：:\\s]*[¥￥]?([0-9.,]+\\s*[万亿]?)/),
       initialPrice: pickHead(/起\\s*拍\\s*价[：:\\s]*[¥￥]?([0-9.,]+\\s*[万亿]?)/),
-      consultPrice: pickHead(/(?:评\\s*估\\s*价|市\\s*场\\s*价)[：:\\s]*[¥￥]?([0-9.,]+\\s*[万亿]?)/),
+      consultPrice: pickHead(/(?:评\\s*估\\s*价|市\\s*场\\s*价|网\\s*络\\s*询\\s*价)[：:\\s]*[¥￥]?([0-9.,]+\\s*[万亿]?)/),
       depositPrice: pickHead(/保\\s*证\\s*金[：:\\s]*[¥￥]?([0-9.,]+\\s*[万亿]?)/),
       bidCount: pickHead(/(\\d+)\\s*次出价/) || pickHead(/出价记录\\s*[（(](\\d+)[）)]/),
       applyCount: pickHead(/(\\d+)\\s*人报名/),
@@ -630,6 +644,7 @@ class JdEgoProvider(AuctionProvider):
         data = self._run_ego_script(script)
 
         items: list[RawAuctionItem] = []
+        skipped_cross_city = 0
         cat_hint = resolve_jd_category_id(region)
         for raw in data.get("items") or []:
             item_url = _normalize_jd_item_url(str(raw.get("url") or ""))
@@ -649,6 +664,20 @@ class JdEgoProvider(AuctionProvider):
                     raw_status = "ended"
 
             loc_text = str(raw.get("location") or "").strip()
+            expected_city = region.city.replace("市", "").strip()
+            inferred_city = infer_city_from_text(f"{loc_text} {title}", fallback_city=expected_city)
+            if expected_city and inferred_city and inferred_city != expected_city:
+                skipped_cross_city += 1
+                logger.warning(
+                    "跳过跨城串页 JD 条目: region=%s(%s), inferred_city=%s, item_id=%s, title=%s",
+                    region.name,
+                    expected_city,
+                    inferred_city,
+                    item_id,
+                    title[:60],
+                )
+                continue
+
             district = extract_district(f"{loc_text} {title}", city=region.city)
             area_sqm = _parse_optional_area(raw.get("areaSqm"))
             raw_payload = raw.get("raw") if isinstance(raw.get("raw"), dict) else raw
@@ -675,7 +704,10 @@ class JdEgoProvider(AuctionProvider):
                     status=normalize_status(raw_status, bid_count=bid_count),
                     initial_price=parse_price_yuan(raw.get("initialPrice")),
                     current_price=parse_price_yuan(raw.get("currentPrice")),
-                    consult_price=parse_price_yuan(raw.get("consultPrice")),
+                    consult_price=(
+                        parse_price_yuan(raw.get("consultPrice"))
+                        or extract_consult_price_from_raw(raw.get("raw") if isinstance(raw.get("raw"), dict) else raw)
+                    ),
                     deposit_price=parse_price_yuan(raw.get("depositPrice")),
                     bid_count=bid_count,
                     apply_count=_to_int(raw.get("applyCount")),
@@ -701,6 +733,7 @@ class JdEgoProvider(AuctionProvider):
             has_next=has_next,
             source_url=str(data.get("currentUrl") or url),
             extractor=str(data.get("extractor") or "unknown"),
+            skipped_cross_city=skipped_cross_city,
         )
 
     def fetch_detail(self, item_id: str, url: str) -> RawAuctionDetail:
@@ -731,6 +764,16 @@ class JdEgoProvider(AuctionProvider):
         current_price = parse_price_yuan(data.get("currentPrice"))
         if detail_status == "upcoming" and initial_price is not None:
             current_price = initial_price
+        ref_price = initial_price or current_price
+        head_consult = parse_price_yuan(data.get("consultPrice"))
+        if head_consult is not None and ref_price is not None and ref_price > 0:
+            min_ratio = 0.5 if initial_price is not None else 0.25
+            if head_consult < ref_price * min_ratio or head_consult > ref_price * 10.0:
+                head_consult = None
+        consult_price = head_consult or extract_consult_price(
+            f"{notice_text}\n{survey_text}",
+            reference_price=ref_price,
+        )
 
         return RawAuctionDetail(
             platform=self.platform,
@@ -740,7 +783,7 @@ class JdEgoProvider(AuctionProvider):
             status=detail_status,
             current_price=current_price,
             initial_price=initial_price,
-            consult_price=parse_price_yuan(data.get("consultPrice")),
+            consult_price=consult_price,
             deposit_price=parse_price_yuan(data.get("depositPrice")),
             bid_count=bid_count,
             apply_count=_to_int(data.get("applyCount")),

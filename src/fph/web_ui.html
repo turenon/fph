@@ -4098,9 +4098,14 @@
             limit: 30,
           });
           const rec = res.recomputed || {};
-          const localFilled = (rec.areas_filled || 0) + (rec.unit_prices_filled || 0);
+          const localFilled = (rec.areas_filled || 0) + (rec.unit_prices_filled || 0) + (rec.consult_prices_filled || 0);
           if (localFilled > 0) {
-            showToast(`本地重算已补齐：面积 ${rec.areas_filled || 0} 条、单价 ${rec.unit_prices_filled || 0} 条`, "success", 3200);
+            const parts = [
+              `面积 ${rec.areas_filled || 0} 条`,
+              `单价 ${rec.unit_prices_filled || 0} 条`,
+            ];
+            if (rec.consult_prices_filled) parts.push(`评估价 ${rec.consult_prices_filled} 条`);
+            showToast(`本地重算已补齐：${parts.join("、")}`, "success", 3200);
           }
           if (res.queued > 0 && res.job) {
             state.lastEnrichStatus = res.job.status;

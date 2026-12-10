@@ -344,6 +344,32 @@ def _cmd_cleanup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_repair_properties(args: argparse.Namespace) -> int:
+    cfg = _load_or_default(args.config)
+    dry_run = bool(args.dry_run)
+    if dry_run and (not cfg.storage.db_path.exists() or cfg.storage.db_path.stat().st_size == 0):
+        print(f"分裂房产修复 [预览模式，未修改数据库] - {cfg.storage.db_path.resolve()}")
+        print("  数据库文件尚不存在或为空，无需修复。")
+        return 0
+    use_read_only = dry_run and cfg.storage.db_path.exists() and cfg.storage.db_path.stat().st_size > 0
+    with AuctionDB(cfg.storage.db_path, read_only=use_read_only) as db:
+        result = db.repair_split_properties(dry_run=dry_run)
+
+    mode_label = "预览模式，未修改数据库" if dry_run else "已执行修复"
+    action_prefix = "待" if dry_run else "已"
+    print(f"分裂房产修复 [{mode_label}] - {cfg.storage.db_path.resolve()}")
+    print(f"  {action_prefix}合并分裂房产组: {result['merged_groups']} 组（移除重复房产 {result['merged_properties']} 条）")
+    print(f"  {action_prefix}迁移关联拍卖轮次: {result['rounds_moved']} 条")
+    print(f"  {action_prefix}纠正错标城市记录: {result['cities_fixed']} 条")
+    print(f"  {action_prefix}同步规范化地址键: {result['keys_normalized']} 条")
+    print(f"  {action_prefix}清理孤立无轮次房产: {result['orphans_deleted']} 条")
+    if dry_run:
+        print("提示: 当前为预览模式，未修改数据库；确认无误后去掉 --dry-run 执行实际修复。")
+    else:
+        print("修复完成，数据库已更新。")
+    return 0
+
+
 def _cmd_stats(args: argparse.Namespace) -> int:
     cfg = _load_or_default(args.config)
     with AuctionDB(cfg.storage.db_path) as db:
@@ -516,6 +542,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cleanup.add_argument("--keep-non-residential", action="store_true", help="保留非目标物业类型记录，不按物业类型清理")
     p_cleanup.add_argument("--no-reset-captcha", action="store_true", help="不重置被滑块验证污染的详情记录")
     p_cleanup.set_defaults(func=_cmd_cleanup)
+
+    p_repair = sub.add_parser("repair-properties", help="合并因跨城错标或地址前缀差异分裂的同套房产，并清理孤立房产记录")
+    p_repair.add_argument("--dry-run", action="store_true", help="仅预览待合并与清理统计，不修改数据库")
+    p_repair.set_defaults(func=_cmd_repair_properties)
 
     p_stats = sub.add_parser("stats", help="查看区域住宅法拍行情统计（成交率、均折、单价）")
     p_stats.add_argument("--city", help="按城市过滤（如 福州 / 龙岩）")
