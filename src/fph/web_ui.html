@@ -945,6 +945,98 @@
       transform: translateX(0);
     }
 
+    .auth-modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: var(--backdrop);
+      backdrop-filter: blur(5px);
+      -webkit-backdrop-filter: blur(5px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 1200;
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      transition: opacity var(--dur-slow) var(--ease-out), visibility var(--dur-slow);
+    }
+
+    .auth-modal-backdrop.open {
+      opacity: 1;
+      visibility: visible;
+      pointer-events: auto;
+    }
+
+    .auth-modal {
+      width: min(460px, 100%);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: var(--shadow-lg);
+      padding: 22px 24px 20px;
+      transform: translateY(10px) scale(0.98);
+      transition: transform var(--dur-slow) var(--ease-out);
+    }
+
+    .auth-modal-backdrop.open .auth-modal {
+      transform: translateY(0) scale(1);
+    }
+
+    .auth-modal-title {
+      margin: 0 0 10px;
+      font-size: 17px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .auth-modal-meta {
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin: 12px 0;
+      font-size: 13px;
+      line-height: 1.6;
+    }
+
+    .auth-modal-retry {
+      margin: 10px 0 0;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      color: var(--text);
+      font-size: 12.5px;
+      line-height: 1.5;
+      display: none;
+    }
+
+    .auth-modal-retry.open {
+      display: block;
+    }
+
+    .auth-modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+      margin-top: 18px;
+      flex-wrap: wrap;
+    }
+
+    .btn-danger-outline {
+      border-color: rgba(220, 38, 38, 0.45);
+      color: var(--red, #dc2626);
+    }
+
+    .btn-danger-outline.confirming {
+      background: var(--red, #dc2626);
+      border-color: var(--red, #dc2626);
+      color: #fff;
+    }
+
     .drawer-header {
       padding: 16px 20px;
       border-bottom: 1px solid var(--border);
@@ -2647,7 +2739,7 @@
           actionHtml = '<button class="btn btn-sm btn-primary" id="btnDrawerResumeEnrich" type="button">已完成验证，继续采集</button>';
         }
         const msgHtml = job.status === "auth_required"
-          ? '请在浏览器采集窗口手动完成验证，通过后将自动继续采集（也可点击右侧按钮立即继续）。'
+          ? '已暂停并交给你处理，完成验证后请点击「已完成验证，继续采集」交还控制权。'
           : (job.errors && job.errors.length ? escapeHtml(job.errors[0]) : `进度 ${processed}/${job.total}（成功 ${job.succeeded} · 跳过 ${job.skipped} · 失败 ${job.failed}）`);
         bar.innerHTML = `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
@@ -2705,7 +2797,7 @@
             : "";
           detailLine = `<div style="font-size:12px;color:var(--text-muted);margin-top:2px;">正在抓取: ${escapeHtml(job.current_title)}${deferredNote}</div>`;
         } else if (job.status === "auth_required") {
-          detailLine = `<div style="font-size:12px;margin-top:2px;">请在 <strong>ego(lite)</strong> Space <code>${escapeHtml(job.task_space || "fph-auction-collector")}</code> 完成验证，通过后自动继续（或点击右侧按钮继续）。</div>`;
+          detailLine = `<div style="font-size:12px;margin-top:2px;">已暂停等待你在 <strong>ego(lite)</strong> Space <code>${escapeHtml(job.task_space || "fph-auction-collector")}</code> 完成验证，完成后请点击「已完成验证，继续采集」。</div>`;
         } else if (job.errors && job.errors.length) {
           detailLine = `<div style="font-size:12px;color:var(--red);margin-top:2px;">异常记录: ${escapeHtml(job.errors[0])}</div>`;
         }
@@ -2758,10 +2850,103 @@
         }
       }
 
+      let authCancelConfirmTimer = null;
+      let lastAuthModalKey = "";
+
+      function resetAuthCancelConfirm() {
+        if (authCancelConfirmTimer) {
+          clearTimeout(authCancelConfirmTimer);
+          authCancelConfirmTimer = null;
+        }
+        const cancelBtn = $("btnAuthModalCancel");
+        if (cancelBtn) {
+          cancelBtn.dataset.confirming = "0";
+          cancelBtn.classList.remove("confirming");
+          cancelBtn.textContent = "终止任务";
+          cancelBtn.disabled = false;
+        }
+      }
+
+      function renderAuthModal(job) {
+        const backdrop = $("authModalBackdrop");
+        if (!backdrop) return;
+        const shouldOpen = Boolean(job && job.status === "auth_required");
+        if (!shouldOpen) {
+          backdrop.classList.remove("open");
+          backdrop.setAttribute("aria-hidden", "true");
+          lastAuthModalKey = "";
+          resetAuthCancelConfirm();
+          return;
+        }
+        const platText = job.auth_platform ? platformLabel(job.auth_platform) : "采集平台";
+        const spaceText = job.task_space || "fph-auction-collector";
+        const retryCount = Number(job.auth_retry_count || 0);
+        const modalKey = `${job.job_id || ""}:${platText}:${retryCount}`;
+        if ($("authModalPlatform")) $("authModalPlatform").textContent = platText;
+        if ($("authModalSpace")) $("authModalSpace").textContent = spaceText;
+        const retryEl = $("authModalRetryTip");
+        if (retryEl) {
+          retryEl.classList.toggle("open", retryCount > 1);
+        }
+        if (modalKey !== lastAuthModalKey) {
+          lastAuthModalKey = modalKey;
+          const resumeBtn = $("btnAuthModalResume");
+          if (resumeBtn) {
+            resumeBtn.disabled = false;
+            resumeBtn.textContent = "已完成验证，继续采集";
+          }
+          resetAuthCancelConfirm();
+        }
+        backdrop.classList.add("open");
+        backdrop.setAttribute("aria-hidden", "false");
+      }
+
+      function initAuthModal() {
+        const resumeBtn = $("btnAuthModalResume");
+        if (resumeBtn) {
+          resumeBtn.addEventListener("click", async () => {
+            resumeBtn.disabled = true;
+            resumeBtn.textContent = "正在继续...";
+            resetAuthCancelConfirm();
+            try {
+              const next = await apiPost("/api/enrich/resume", {});
+              renderEnrichBanner(next);
+              scheduleEnrichPoll();
+            } catch (err) {
+              resumeBtn.disabled = false;
+              resumeBtn.textContent = "已完成验证，继续采集";
+              showError(err.message);
+            }
+          });
+        }
+        const cancelBtn = $("btnAuthModalCancel");
+        if (cancelBtn) {
+          cancelBtn.addEventListener("click", async () => {
+            if (cancelBtn.dataset.confirming !== "1") {
+              cancelBtn.dataset.confirming = "1";
+              cancelBtn.classList.add("confirming");
+              cancelBtn.textContent = "确认终止任务？";
+              if (authCancelConfirmTimer) clearTimeout(authCancelConfirmTimer);
+              authCancelConfirmTimer = setTimeout(resetAuthCancelConfirm, 5000);
+              return;
+            }
+            cancelBtn.disabled = true;
+            try {
+              const next = await apiPost("/api/enrich/cancel", {});
+              renderEnrichBanner(next);
+            } catch (err) {
+              resetAuthCancelConfirm();
+              showError(err.message);
+            }
+          });
+        }
+      }
+
       function renderEnrichBanner(job) {
         if (!job || job.status === "idle") {
           if ($("enrichBanner")) $("enrichBanner").className = "enrich-banner";
           if ($("watchEnrichBanner")) $("watchEnrichBanner").className = "enrich-banner";
+          renderAuthModal(null);
           state.enrichActive = false;
           syncBatchBar();
           if (typeof syncWatchBatchBar === "function") syncWatchBatchBar();
@@ -2770,6 +2955,7 @@
 
         renderEnrichBannerInto($("enrichBanner"), $("enrichBannerInfo"), $("enrichBannerActions"), $("enrichProgressFill"), job, true);
         renderEnrichBannerInto($("watchEnrichBanner"), $("watchEnrichBannerInfo"), $("watchEnrichBannerActions"), $("watchEnrichProgressFill"), job, false);
+        renderAuthModal(job);
 
         const isActive = job.status === "running" || job.status === "auth_required";
         state.enrichActive = isActive;
@@ -4454,10 +4640,30 @@
       restoreUiPrefs();
       requestAnimationFrame(updateTabIndicator);
       refreshAll();
+      initAuthModal();
       pollEnrichStatus();
       pollConsoleStatus();
     })();
   </script>
+  <div class="auth-modal-backdrop" id="authModalBackdrop" aria-hidden="true">
+    <div class="auth-modal" role="alertdialog" aria-modal="true" aria-labelledby="authModalTitle">
+      <h2 class="auth-modal-title" id="authModalTitle">需要人机验证</h2>
+      <div style="font-size:13.5px;line-height:1.6;color:var(--text-muted);">
+        采集已暂停，不会自动接管浏览器。请在 <strong>ego(lite)</strong> 窗口中从容完成验证，完成后再由你手动点击继续。
+      </div>
+      <div class="auth-modal-meta">
+        <div><strong>平台：</strong><span id="authModalPlatform">-</span></div>
+        <div><strong>Space：</strong><code id="authModalSpace">fph-auction-collector</code></div>
+      </div>
+      <div class="auth-modal-retry" id="authModalRetryTip">
+        重试后仍检测到验证页面，请确认已在浏览器中完成登录或滑块验证后再点击「已完成验证，继续采集」。
+      </div>
+      <div class="auth-modal-actions">
+        <button class="btn btn-danger-outline" id="btnAuthModalCancel" type="button" data-confirming="0">终止任务</button>
+        <button class="btn btn-primary" id="btnAuthModalResume" type="button">已完成验证，继续采集</button>
+      </div>
+    </div>
+  </div>
 </body>
 
 </html>

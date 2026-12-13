@@ -5,7 +5,9 @@ import io
 import json
 import logging
 import os
+import platform
 import random
+import shutil
 import subprocess
 import sys
 import threading
@@ -34,6 +36,77 @@ _BROWSER_CONSOLE_ACTIONS = {"sync", "enrich", "schedule"}
 _ALLOWED_CONSOLE_ACTIONS = {"sync", "enrich", "doctor", "cleanup", "schedule"}
 _ALLOWED_CLI_PROVIDERS = {"taobao", "jd", "taobao_ego", "jd_ego"}
 _AUTH_LOG_HINTS = ("auth_required", "滑块", "需要登录", "人机验证", "安全验证")
+_PLATFORM_LABELS: dict[str, str] = {"taobao": "淘宝法拍", "jd": "京东法拍"}
+
+
+def _default_auth_dialog_launcher(
+    platform_name: str,
+    task_space: str,
+    retry_count: int,
+    on_resume: Callable[[], None],
+    on_cancel: Callable[[], None],
+) -> Callable[[], None]:
+    """Show a non-blocking macOS native dialog for manual auth handoff without polling the browser."""
+    if platform.system() != "Darwin" or not shutil.which("osascript"):
+        return lambda: None
+
+    plat_label = _PLATFORM_LABELS.get(platform_name, platform_name or "采集平台")
+    retry_tip = "\n（重试后仍检测到验证页面，请确认已完成后再点继续）" if retry_count > 1 else ""
+    safe_msg = (
+        f"平台：{plat_label}\n"
+        f"Space：{task_space}\n\n"
+        f"请在 ego(lite) 中手动完成登录或滑块验证，{retry_tip}\n"
+        "完成后点击「已完成验证，继续采集」。"
+    )
+    escaped = safe_msg.replace("\\", "\\\\").replace('"', '\\"')
+    script = (
+        "beep\n"
+        f'display dialog "{escaped}" with title "FPH 需要人机验证" '
+        'buttons {"终止任务", "已完成验证，继续采集"} '
+        'default button "已完成验证，继续采集"'
+    )
+    dismissed = threading.Event()
+    proc_holder: list[subprocess.Popen[str] | None] = [None]
+
+    def _run() -> None:
+        try:
+            proc = subprocess.Popen(
+                ["osascript", "-e", script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            proc_holder[0] = proc
+            if dismissed.is_set():
+                proc.terminate()
+                return
+            stdout, stderr = proc.communicate()
+            if dismissed.is_set():
+                return
+            if proc.returncode == 0:
+                if "已完成验证，继续采集" in (stdout or ""):
+                    on_resume()
+                elif "终止任务" in (stdout or ""):
+                    on_cancel()
+            elif "-128" in (stderr or ""):
+                # User pressed Escape / closed macOS dialog — keep waiting in Web modal instead of killing job
+                return
+        except Exception as exc:
+            logger.debug("macOS 验证弹窗提示失败: %s", exc)
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+
+    def _dismiss() -> None:
+        dismissed.set()
+        proc = proc_holder[0]
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    return _dismiss
 
 _SORT_SQL_MAP: dict[str, str] = {
     "end_time_desc": "COALESCE(end_time, start_time, last_seen_at) DESC, round_id DESC",
@@ -494,7 +567,12 @@ class EnrichJobManager:
         sleep_fn: Callable[[float], None] = time.sleep,
         is_console_busy_cb: Callable[[], bool] | None = None,
         browser_lock: threading.Lock | None = None,
-        auth_probe_interval: float = 3.0,
+        auth_probe_interval: float = 3.0,  # deprecated, kept for backwards compatibility
+        auth_dialog_launcher: Callable[
+            [str, str, int, Callable[[], None], Callable[[], None]],
+            Callable[[], None],
+        ]
+        | None = None,
     ) -> None:
         self._config = config
         self._provider_factory = provider_factory or build_providers
@@ -502,6 +580,8 @@ class EnrichJobManager:
         self._is_console_busy_cb = is_console_busy_cb
         self._browser_lock = browser_lock or threading.Lock()
         self._auth_probe_interval = max(0.02, float(auth_probe_interval))
+        self._auth_dialog_launcher = auth_dialog_launcher or _default_auth_dialog_launcher
+        self._dismiss_dialog_fn: Callable[[], None] | None = None
         self._cond = threading.Condition()
         self._job: dict[str, Any] = {
             "job_id": "",
@@ -517,6 +597,8 @@ class EnrichJobManager:
             "current_title": "",
             "auth_message": "",
             "auth_url": "",
+            "auth_platform": "",
+            "auth_retry_count": 0,
             "deferred_platforms": [],
             "task_space": config.provider.task_space,
             "started_at": "",
@@ -601,6 +683,8 @@ class EnrichJobManager:
                     "current_title": "",
                     "auth_message": "",
                     "auth_url": "",
+                    "auth_platform": "",
+                    "auth_retry_count": 0,
                     "deferred_platforms": [],
                     "task_space": self._config.provider.task_space,
                     "started_at": now,
@@ -612,6 +696,15 @@ class EnrichJobManager:
                     worker.start()
                 return self._snapshot_locked()
 
+    def _dismiss_auth_dialog(self) -> None:
+        fn = self._dismiss_dialog_fn
+        self._dismiss_dialog_fn = None
+        if fn is not None:
+            try:
+                fn()
+            except Exception:
+                pass
+
     def resume(self) -> dict[str, Any]:
         with self._cond:
             if self._job["status"] != "auth_required":
@@ -619,6 +712,7 @@ class EnrichJobManager:
             self._job["status"] = "running"
             self._job["auth_message"] = ""
             self._job["auth_url"] = ""
+            self._dismiss_auth_dialog()
             self._cond.notify_all()
             return self._snapshot_locked()
 
@@ -628,65 +722,79 @@ class EnrichJobManager:
                 self._job["status"] = "cancelled"
                 self._job["auth_message"] = ""
                 self._job["auth_url"] = ""
+                self._job["auth_platform"] = ""
+                self._job["auth_retry_count"] = 0
                 self._job["deferred_platforms"] = []
                 self._job["current_round_id"] = None
                 self._job["current_item_id"] = ""
                 self._job["current_title"] = ""
                 self._job["finished_at"] = now_str()
                 self._pending.clear()
+                self._dismiss_auth_dialog()
                 self._cond.notify_all()
             return self._snapshot_locked()
 
-    def _wait_for_auth_or_auto_resume(self, job_id: str, exc: AuthRequiredError, prov: Any) -> bool:
-        """Pause on auth_required and auto-resume when user clears auth in the visible browser."""
-        wait_started = time.monotonic()
-        last_probe = wait_started
-        max_wait = max(0, int(self._config.provider.auth_wait_timeout_seconds))
-        probe_fn = getattr(prov, "check_auth_cleared", None)
-        wait_step = min(1.0, self._auth_probe_interval)
-
+    def _wait_for_auth_or_auto_resume(
+        self,
+        job_id: str,
+        exc: AuthRequiredError,
+        prov: Any,
+        *,
+        platform_name: str = "",
+    ) -> bool:
+        """Pause on auth_required and wait strictly for explicit user handback via Web modal or native dialog."""
+        resolved_platform = platform_name or str(getattr(prov, "platform", "") or "")
         with self._cond:
             if self._job["job_id"] != job_id or self._job["status"] == "cancelled":
                 return False
+            retry_count = int(self._job.get("auth_retry_count") or 0) + 1
+            task_space = exc.task_space or self._config.provider.task_space
             self._job["status"] = "auth_required"
             self._job["auth_message"] = str(exc)
             self._job["auth_url"] = exc.url
-            self._job["task_space"] = exc.task_space or self._config.provider.task_space
+            self._job["auth_platform"] = resolved_platform
+            self._job["auth_retry_count"] = retry_count
+            self._job["task_space"] = task_space
+            self._dismiss_auth_dialog()
 
-        while True:
-            should_probe = False
-            with self._cond:
+        def _on_resume() -> None:
+            try:
+                self.resume()
+            except ValueError:
+                pass
+
+        def _on_cancel() -> None:
+            self.cancel()
+
+        try:
+            dismiss_fn = self._auth_dialog_launcher(
+                resolved_platform,
+                task_space,
+                retry_count,
+                _on_resume,
+                _on_cancel,
+            )
+        except Exception:
+            dismiss_fn = None
+
+        with self._cond:
+            if self._job["job_id"] != job_id or self._job["status"] != "auth_required":
+                if dismiss_fn is not None:
+                    try:
+                        dismiss_fn()
+                    except Exception:
+                        pass
+                return self._job["job_id"] == job_id and self._job["status"] != "cancelled"
+            self._dismiss_dialog_fn = dismiss_fn
+
+            while True:
                 if self._job["job_id"] != job_id or self._job["status"] == "cancelled":
+                    self._dismiss_auth_dialog()
                     return False
                 if self._job["status"] != "auth_required":
+                    self._dismiss_auth_dialog()
                     return True
-                now_mono = time.monotonic()
-                if max_wait > 0 and (now_mono - wait_started) >= max_wait:
-                    self._job["status"] = "error"
-                    self._job["errors"].append("等待人机验证超时，任务已自动结束")
-                    self._job["finished_at"] = now_str()
-                    self._pending.clear()
-                    return False
-                if callable(probe_fn) and (now_mono - last_probe) >= self._auth_probe_interval:
-                    should_probe = True
-                    last_probe = now_mono
-                else:
-                    self._cond.wait(timeout=wait_step)
-
-            if should_probe:
-                try:
-                    cleared = bool(probe_fn())
-                except Exception:
-                    cleared = False
-                if cleared:
-                    with self._cond:
-                        if self._job["job_id"] != job_id or self._job["status"] == "cancelled":
-                            return False
-                        if self._job["status"] == "auth_required":
-                            self._job["status"] = "running"
-                            self._job["auth_message"] = ""
-                            self._job["auth_url"] = ""
-                            return True
+                self._cond.wait(timeout=1.0)
 
     @staticmethod
     def _resolve_provider_for_platform(
@@ -755,7 +863,12 @@ class EnrichJobManager:
                         )
                     except Exception:
                         deferred_prov = None
-                    if not self._wait_for_auth_or_auto_resume(job_id, resume_deferred_exc, deferred_prov):
+                    if not self._wait_for_auth_or_auto_resume(
+                        job_id,
+                        resume_deferred_exc,
+                        deferred_prov,
+                        platform_name=resume_deferred_platform,
+                    ):
                         return
 
                 if requests_made > 0:
@@ -793,6 +906,8 @@ class EnrichJobManager:
                             self._pending.pop(0)
                             self._job["succeeded"] += 1
                             self._job["processed"] += 1
+                            self._job["auth_retry_count"] = 0
+                            self._job["auth_platform"] = ""
                 except AuthRequiredError as exc:
                     deferred_now = False
                     with self._cond:
@@ -814,7 +929,12 @@ class EnrichJobManager:
                             deferred_now = True
                     if deferred_now:
                         continue
-                    if not self._wait_for_auth_or_auto_resume(job_id, exc, prov):
+                    if not self._wait_for_auth_or_auto_resume(
+                        job_id,
+                        exc,
+                        prov,
+                        platform_name=platform_name,
+                    ):
                         return
                 except ProviderError as exc:
                     logger.warning("Web 批量补抓详情失败 platform=%s item_id=%s: %s", platform_name, item["item_id"], exc)
@@ -1142,6 +1262,11 @@ class _FphHTTPServer(ThreadingHTTPServer):
         sleep_fn: Callable[[float], None] = time.sleep,
         process_factory: Callable[[list[str], dict[str, str]], Any] | None = None,
         auth_probe_interval: float = 3.0,
+        auth_dialog_launcher: Callable[
+            [str, str, int, Callable[[], None], Callable[[], None]],
+            Callable[[], None],
+        ]
+        | None = None,
     ) -> None:
         self.app_config = config
         self._browser_lock = browser_lock = threading.Lock()
@@ -1157,6 +1282,7 @@ class _FphHTTPServer(ThreadingHTTPServer):
             is_console_busy_cb=self.cli_manager.is_browser_busy,
             browser_lock=self._browser_lock,
             auth_probe_interval=auth_probe_interval,
+            auth_dialog_launcher=auth_dialog_launcher,
         )
         self.cli_manager._is_browser_busy_cb = lambda: (
             self.enrich_manager.status().get("status") in {"running", "auth_required"}
@@ -1554,6 +1680,11 @@ def create_web_server(
     sleep_fn: Callable[[float], None] = time.sleep,
     process_factory: Callable[[list[str], dict[str, str]], Any] | None = None,
     auth_probe_interval: float = 3.0,
+    auth_dialog_launcher: Callable[
+        [str, str, int, Callable[[], None], Callable[[], None]],
+        Callable[[], None],
+    ]
+    | None = None,
 ) -> ThreadingHTTPServer:
     """Create a threaded local HTTP server serving the FPH data dashboard."""
     return _FphHTTPServer(
@@ -1564,6 +1695,7 @@ def create_web_server(
         sleep_fn=sleep_fn,
         process_factory=process_factory,
         auth_probe_interval=auth_probe_interval,
+        auth_dialog_launcher=auth_dialog_launcher,
     )
 
 

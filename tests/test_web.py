@@ -367,6 +367,7 @@ class WebDashboardTest(unittest.TestCase):
             port=0,
             provider_factory=lambda _cfg: {"taobao_ego": stub},
             sleep_fn=lambda _: None,
+            auth_dialog_launcher=lambda *_: (lambda: None),
         )
         port = server.server_address[1]
         base = f"http://127.0.0.1:{port}"
@@ -773,7 +774,7 @@ class WebDashboardTest(unittest.TestCase):
             server.server_close()
             thread.join(timeout=5)
 
-    def test_batch_enrich_platform_isolation_and_auto_resume(self) -> None:
+    def test_batch_enrich_platform_isolation_and_manual_auth_handback(self) -> None:
         with AuctionDB(self.db_path, read_only=True) as db:
             tb_row = db.conn.execute("SELECT id FROM auction_rounds WHERE item_id = 'w_202_r2'").fetchone()
             jd_row = db.conn.execute("SELECT id FROM auction_rounds WHERE item_id = 'w_404_jd'").fetchone()
@@ -781,6 +782,7 @@ class WebDashboardTest(unittest.TestCase):
             jd_id = int(jd_row["id"])
 
         call_order: list[str] = []
+        dialog_events: list[dict] = []
 
         class _TaobaoAuthStub:
             platform = "taobao"
@@ -798,9 +800,8 @@ class WebDashboardTest(unittest.TestCase):
 
             def check_auth_cleared(self) -> bool:
                 self.probe_calls += 1
-                if self.probe_calls >= 2:
-                    self.cleared = True
-                return self.cleared
+                self.cleared = True
+                return True
 
             def fetch_detail(self, item_id: str, url: str) -> RawAuctionDetail:
                 call_order.append(f"taobao:{item_id}")
@@ -838,6 +839,22 @@ class WebDashboardTest(unittest.TestCase):
                     notice_text="建筑面积115平方米。",
                 )
 
+        def _fake_dialog(plat: str, space: str, retry_count: int, on_resume, on_cancel):
+            ev = {
+                "platform": plat,
+                "space": space,
+                "retry_count": retry_count,
+                "on_resume": on_resume,
+                "on_cancel": on_cancel,
+                "dismissed": 0,
+            }
+            dialog_events.append(ev)
+
+            def _dismiss() -> None:
+                ev["dismissed"] += 1
+
+            return _dismiss
+
         tb_stub = _TaobaoAuthStub()
         jd_stub = _JdOkStub()
 
@@ -852,6 +869,7 @@ class WebDashboardTest(unittest.TestCase):
             provider_factory=lambda _c: {"taobao": tb_stub, "jd": jd_stub},
             sleep_fn=lambda _: None,
             auth_probe_interval=0.04,
+            auth_dialog_launcher=_fake_dialog,
         )
         port = server.server_address[1]
         base = f"http://127.0.0.1:{port}"
@@ -867,6 +885,52 @@ class WebDashboardTest(unittest.TestCase):
             with urlopen(req, timeout=5) as resp:
                 self.assertEqual(resp.status, 202)
 
+            # Wait until deferred Taobao enters auth_required
+            snap = None
+            for _ in range(80):
+                with urlopen(f"{base}/api/enrich/status", timeout=5) as resp:
+                    snap = json.loads(resp.read().decode("utf-8"))
+                if snap["status"] == "auth_required":
+                    break
+                time.sleep(0.05)
+
+            self.assertIsNotNone(snap)
+            self.assertEqual(snap["status"], "auth_required")
+            self.assertEqual(snap["auth_platform"], "taobao")
+            self.assertEqual(snap["auth_retry_count"], 1)
+            self.assertEqual(len(dialog_events), 1)
+            self.assertEqual(dialog_events[0]["platform"], "taobao")
+            self.assertEqual(dialog_events[0]["space"], "tb-space")
+            self.assertEqual(dialog_events[0]["retry_count"], 1)
+
+            # Must NOT auto-probe or auto-resume even after waiting well past auth_probe_interval
+            time.sleep(0.2)
+            with urlopen(f"{base}/api/enrich/status", timeout=5) as resp:
+                still_paused = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(still_paused["status"], "auth_required")
+            self.assertEqual(tb_stub.probe_calls, 0)
+
+            # Clicking resume before clearing captcha re-opens auth_required with retry_count=2
+            resume_req = Request(f"{base}/api/enrich/resume", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+            with urlopen(resume_req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+            self.assertGreaterEqual(dialog_events[0]["dismissed"], 1)
+
+            for _ in range(80):
+                with urlopen(f"{base}/api/enrich/status", timeout=5) as resp:
+                    snap2 = json.loads(resp.read().decode("utf-8"))
+                if snap2["status"] == "auth_required" and snap2["auth_retry_count"] == 2:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(snap2["status"], "auth_required")
+            self.assertEqual(snap2["auth_retry_count"], 2)
+            self.assertEqual(len(dialog_events), 2)
+            self.assertEqual(tb_stub.probe_calls, 0)
+
+            # Now user finishes captcha and hands back control via native dialog callback
+            tb_stub.cleared = True
+            dialog_events[1]["on_resume"]()
+
             final_snap = None
             for _ in range(80):
                 with urlopen(f"{base}/api/enrich/status", timeout=5) as resp:
@@ -878,9 +942,9 @@ class WebDashboardTest(unittest.TestCase):
             self.assertIsNotNone(final_snap)
             self.assertEqual(final_snap["status"], "completed")
             self.assertEqual(final_snap["succeeded"], 2)
-            self.assertGreaterEqual(tb_stub.probe_calls, 2)
-            # Taobao auth deferred -> JD ran before Taobao retried
-            self.assertEqual(call_order, ["taobao:w_202_r2", "jd:w_404_jd", "taobao:w_202_r2"])
+            self.assertEqual(tb_stub.probe_calls, 0)
+            # Taobao auth deferred -> JD ran before Taobao retried twice
+            self.assertEqual(call_order, ["taobao:w_202_r2", "jd:w_404_jd", "taobao:w_202_r2", "taobao:w_202_r2"])
             for _ in range(40):
                 if tb_stub.close_calls >= 1 and jd_stub.close_calls >= 1:
                     break
