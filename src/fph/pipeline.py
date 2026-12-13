@@ -371,6 +371,11 @@ class SyncPipeline:
                             pages_in_query += 1
 
                             if not res.items:
+                                if res.skipped_cross_city > 0:
+                                    raise ProviderError(
+                                        f"[{region.name}] page={page} 全部 {res.skipped_cross_city} 条卡片均为跨城串页数据，"
+                                        "中止当前查询以保护断点"
+                                    )
                                 logger.info("[%s] page=%d 无更多条目，停止翻页", region.name, page)
                                 if is_ended_query and not backfill_done:
                                     self.db.save_checkpoint(

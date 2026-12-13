@@ -669,6 +669,82 @@ status_scopes = ["ended"]
             self.assertEqual(rc_enrich, 0)
             self.assertEqual(enrich_ok_prov.close_calls, 1)
 
+    def test_repair_properties_cli_dry_run_and_execute(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.toml"
+            db_path = Path(tmpdir) / "repair.db"
+            cfg_path.write_text(
+                f"""
+[storage]
+db_path = "{db_path.as_posix()}"
+
+[[regions]]
+name = "龙岩市-住宅"
+province = "福建"
+city = "龙岩"
+""".strip(),
+                encoding="utf-8",
+            )
+            with AuctionDB(db_path) as db:
+                p_ok, r_ok, _ = db.upsert_list_item(
+                    RawAuctionItem(
+                        platform="jd",
+                        item_id="311727854",
+                        url="https://paimai.jd.com/311727854",
+                        title="龙岩新罗区万达广场D2幢601的房产。",
+                        province="福建",
+                        city="龙岩",
+                        stage="二拍",
+                        status="upcoming",
+                        initial_price=584000,
+                        current_price=584000,
+                    )
+                )
+                cur = db.conn.execute(
+                    """
+                    INSERT INTO properties (
+                        property_key, province, city, district, community_name,
+                        normalized_address, address, property_type, is_partial_share,
+                        ownership_share, area_sqm, risk_tags_json, risk_level,
+                        first_seen_at, updated_at
+                    ) VALUES ('cli_wrong_city_key', '福建', '福州', '龙岩新罗区', '万达广场',
+                              '龙岩新罗区万达广场d2幢601的房产', '龙岩新罗区万达广场D2幢601',
+                              'residential', 0, '100%', 133.51, '[]', 'low', '2026-11-25 10:00:00', '2026-11-25 10:00:00')
+                    """
+                )
+                wrong_pid = int(cur.lastrowid)
+                db.conn.execute(
+                    """
+                    INSERT INTO auction_rounds (
+                        property_id, platform, item_id, url, title, stage, status,
+                        first_seen_at, last_seen_at
+                    ) VALUES (?, 'jd', '311515686', 'https://paimai.jd.com/311515686',
+                              '龙岩新罗区万达广场D2幢601的房产。', '一拍', 'failed',
+                              '2026-11-25 10:00:00', '2026-11-25 10:00:00')
+                    """,
+                    (wrong_pid,),
+                )
+                db.conn.commit()
+
+            out_dry = io.StringIO()
+            with redirect_stdout(out_dry):
+                rc_dry = main(["-c", str(cfg_path), "repair-properties", "--dry-run"])
+            self.assertEqual(rc_dry, 0)
+            self.assertIn("待合并分裂房产组: 1 组", out_dry.getvalue())
+            self.assertIn("待迁移关联拍卖轮次: 1 条", out_dry.getvalue())
+
+            out_run = io.StringIO()
+            with redirect_stdout(out_run):
+                rc_run = main(["-c", str(cfg_path), "repair-properties"])
+            self.assertEqual(rc_run, 0)
+            self.assertIn("已合并分裂房产组: 1 组", out_run.getvalue())
+
+            with AuctionDB(db_path, read_only=True) as db:
+                cnt = db.conn.execute(
+                    "SELECT COUNT(*) FROM auction_rounds WHERE property_id = ?", (p_ok,)
+                ).fetchone()[0]
+                self.assertEqual(cnt, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

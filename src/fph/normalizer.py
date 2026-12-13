@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import re
 from datetime import datetime, timezone, timedelta
+from typing import Any
 
 from fph.models import ParsedPropertyInfo
 
@@ -48,6 +51,78 @@ CITY_DISTRICTS: dict[str, tuple[str, ...]] = {
         "漳平市",
     ),
 }
+
+_GENERIC_DISTRICT_NAMES: frozenset[str] = frozenset({"高新区"})
+_KNOWN_DISTRICT_CITIES: frozenset[str] = frozenset(
+    dist for districts in CITY_DISTRICTS.values() for dist in districts if dist.endswith("市")
+)
+_OTHER_CITY_RE = re.compile(
+    r"([\u4e00-\u9fa5]{2,4}市)(?![场民政委府中内区级立属标值价盈净销占面容井侩斤尺寸亩])"
+)
+_NON_CITY_PREFIX_CHARS: frozenset[str] = frozenset("区县镇乡街道路径村")
+_NON_CITY_SUFFIXES: tuple[str, ...] = (
+    "超市", "夜市", "集市", "菜市", "门市", "花市", "车市", "楼市", "房市",
+    "股市", "债市", "黑市", "城市", "都市", "全市", "本市", "外市", "闹市",
+)
+
+
+def infer_city_from_text(text: str, *, fallback_city: str = "") -> str:
+    """Infer a known city name from address/title text when it unambiguously points to one.
+
+    Returns ``fallback_city`` unchanged when text has no clear city/district signal,
+    mentions an unconfigured prefecture city (e.g. '南京市鼓楼区'), or mentions
+    multiple known cities.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return fallback_city
+
+    explicit_hits: set[str] = set()
+    for city, districts in CITY_DISTRICTS.items():
+        if (
+            f"{city}市" in raw
+            or f"福建省{city}" in raw
+            or f"福建{city}" in raw
+        ):
+            explicit_hits.add(city)
+            continue
+        for dist in districts:
+            if dist in _GENERIC_DISTRICT_NAMES:
+                continue
+            if f"{city}{dist}" in raw:
+                explicit_hits.add(city)
+                break
+
+    if len(explicit_hits) == 1:
+        return next(iter(explicit_hits))
+    if len(explicit_hits) > 1:
+        return fallback_city
+
+    # Guard against cross-province duplicate district names (e.g. '南京市鼓楼区'):
+    # if text explicitly mentions another city not in CITY_DISTRICTS, do not guess by district.
+    known_city_tokens = {f"{c}市" for c in CITY_DISTRICTS} | _KNOWN_DISTRICT_CITIES
+    for m in _OTHER_CITY_RE.finditer(raw):
+        token = m.group(1)
+        if any(token.endswith(k) for k in known_city_tokens):
+            continue
+        if len(token) >= 2 and token[-2] in _NON_CITY_PREFIX_CHARS:
+            continue
+        if token.endswith(_NON_CITY_SUFFIXES):
+            continue
+        return fallback_city
+
+    district_hits: set[str] = set()
+    for city, districts in CITY_DISTRICTS.items():
+        for dist in districts:
+            if dist in _GENERIC_DISTRICT_NAMES:
+                continue
+            if dist in raw:
+                district_hits.add(city)
+                break
+
+    if len(district_hits) == 1:
+        return next(iter(district_hits))
+    return fallback_city
 
 STAGE_PATTERNS: list[tuple[str, tuple[str, ...]]] = [
     ("变卖", ("变卖", "【变卖】", "（变卖）")),
@@ -95,13 +170,21 @@ OWNERSHIP_SHARE_RE = re.compile(
 )
 
 
-def parse_price_yuan(value: str | int | float | None) -> float | None:
-    """Parse Taobao price text (e.g. '¥119.05万', '1.2亿', 524528) into yuan."""
-    if value is None:
+def parse_price_yuan(value: str | int | float | None, *, allow_zero: bool = False) -> float | None:
+    """Parse Taobao/JD price text (e.g. '¥119.05万', '1.2亿', 524528) into yuan.
+
+    By default returns None for non-positive values (<= 0), because platforms
+    commonly emit 0 when assessment/consult price is absent.
+    """
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         val = float(value)
-        return val if val >= 0 else None
+        if not math.isfinite(val):
+            return None
+        if val < 0 or (not allow_zero and val <= 0):
+            return None
+        return round(val, 2)
 
     text = str(value).strip().replace(",", "").replace("￥", "").replace("¥", "").replace("元", "")
     if not text:
@@ -113,10 +196,72 @@ def parse_price_yuan(value: str | int | float | None) -> float | None:
     num = float(m.group(1))
     unit = m.group(2)
     if unit == "亿":
-        return round(num * 100_000_000, 2)
-    if unit == "万":
-        return round(num * 10_000, 2)
-    return round(num, 2)
+        val = round(num * 100_000_000, 2)
+    elif unit == "万":
+        val = round(num * 10_000, 2)
+    else:
+        val = round(num, 2)
+    if not math.isfinite(val) or val < 0 or (not allow_zero and val <= 0):
+        return None
+    return val
+
+
+_CONSULT_PRICE_PRIMARY_RE = re.compile(
+    r"(?:网络询价总价|税务询价总价|定向询价总价|标的评估总价|标的询价总价|评估总价|询价总价|议价总价|处置参考价)"
+    r"[：:\s\t]*(?:人民币|[¥￥])?\s*([0-9][0-9,]*(?:\.[0-9]+)?\s*(?:万元|万|亿元|亿|元)?)"
+)
+
+_CONSULT_PRICE_SECONDARY_RE = re.compile(
+    r"(?:评估价|市场价|询价价格|询价结果)"
+    r"[：:\s\t]*(?:人民币|[¥￥])?\s*([0-9][0-9,]*(?:\.[0-9]+)?\s*(?:万元|万|亿元|亿|元)?)"
+)
+
+
+def extract_consult_price_from_raw(raw_payload: Any) -> float | None:
+    """Extract positive consult/assessment/market price from structured raw_json payload."""
+    if raw_payload is None:
+        return None
+    obj: Any = raw_payload
+    if isinstance(raw_payload, str):
+        stripped = raw_payload.strip()
+        if not stripped:
+            return None
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(obj, dict):
+        return None
+
+    containers: list[dict[str, Any]] = [obj]
+    for nested_key in ("data", "realtimeInfo"):
+        nested = obj.get(nested_key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+
+    for container in containers:
+        for key in ("consultPrice", "assessmentPrice", "marketPrice", "assessPrice"):
+            val = parse_price_yuan(container.get(key))
+            if val is not None and val > 0:
+                return val
+    return None
+
+
+def extract_consult_price(text: str, *, reference_price: float | None = None) -> float | None:
+    """Extract assessment/inquiry total price from auction notice or survey text."""
+    if not text:
+        return None
+
+    ref = reference_price if (reference_price is not None and reference_price > 0) else None
+    for pattern in (_CONSULT_PRICE_PRIMARY_RE, _CONSULT_PRICE_SECONDARY_RE):
+        for m in pattern.finditer(text):
+            val = parse_price_yuan(m.group(1))
+            if val is None or val <= 0:
+                continue
+            if ref is not None and (val < ref * 0.5 or val > ref * 10.0):
+                continue
+            return val
+    return None
 
 
 def normalize_datetime(value: str | int | float | None, reference_year: int | None = None) -> str | None:
@@ -366,17 +511,27 @@ def normalize_address_for_key(title: str, address: str = "", province: str = "",
     base = re.sub(r"[\s,，。、;；:：'\"“”‘’]+", "", base)
 
     # Remove redundant province/city prefixes so '福建省福州市鼓楼区...' and '福州市鼓楼区...' match
+    clean_prov = province.replace("省", "").strip()
+    clean_city = city.replace("市", "").strip()
     for prefix in (
-        f"{province}省{city}市",
-        f"{province}{city}市",
-        f"{province}省{city}",
-        f"{province}{city}",
-        f"{city}市",
-        f"{province}省",
+        f"{clean_prov}省{clean_city}市" if clean_prov and clean_city else "",
+        f"{clean_prov}{clean_city}市" if clean_prov and clean_city else "",
+        f"{clean_prov}省{clean_city}" if clean_prov and clean_city else "",
+        f"{clean_prov}{clean_city}" if clean_prov and clean_city else "",
+        f"{clean_city}市" if clean_city else "",
+        f"{clean_prov}省" if clean_prov else "",
     ):
         if prefix and base.startswith(prefix):
             base = base[len(prefix) :]
             break
+
+    # Also strip bare city name when immediately followed by one of its districts (e.g. '龙岩新罗区...')
+    if clean_city and base.startswith(clean_city):
+        rest = base[len(clean_city) :]
+        for dist in CITY_DISTRICTS.get(clean_city, ()):
+            if dist not in _GENERIC_DISTRICT_NAMES and rest.startswith(dist):
+                base = rest
+                break
 
     return base.lower()
 

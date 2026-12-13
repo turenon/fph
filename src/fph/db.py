@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import sqlite3
 from collections.abc import Sequence
@@ -10,13 +11,21 @@ from typing import Any
 
 from fph.models import RawAuctionDetail, RawAuctionItem, SyncSummary
 from fph.normalizer import (
+    build_property_key,
     classify_property_type,
     extract_area_sqm,
+    extract_consult_price,
+    extract_consult_price_from_raw,
+    extract_district,
+    infer_city_from_text,
+    normalize_address_for_key,
     normalize_datetime,
     normalize_stage,
     normalize_status,
     parse_property_info,
 )
+
+logger = logging.getLogger(__name__)
 
 CN_TZ = timezone(timedelta(hours=8))
 UNSET = object()
@@ -232,6 +241,15 @@ def now_str() -> str:
     return datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _positive_price(value: float | None) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    val = float(value)
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return val
+
+
 def _calc_discount(price: float | None, consult: float | None) -> float | None:
     if price is None or consult is None or consult <= 0:
         return None
@@ -429,12 +447,31 @@ class AuctionDB:
 
     def _upsert_list_item_tx(self, item: RawAuctionItem) -> tuple[int, int, bool]:
         ts = now_str()
+        item_city_clean = (item.city or "").replace("市", "").strip()
+        effective_city = infer_city_from_text(
+            f"{item.address} {item.title} {item.district}",
+            fallback_city=item.city,
+        )
+        effective_city_clean = (effective_city or "").replace("市", "").strip()
+        city_corrected = bool(
+            item_city_clean and effective_city_clean and effective_city_clean != item_city_clean
+        )
+        if city_corrected:
+            logger.warning(
+                "入库纠正跨城错标: platform=%s item_id=%s item_city=%s -> effective_city=%s title=%s",
+                item.platform,
+                item.item_id,
+                item.city,
+                effective_city,
+                item.title[:60],
+            )
+
         parsed = parse_property_info(
             item_id=item.item_id,
             title=item.title,
             province=item.province,
-            city=item.city,
-            explicit_district=item.district,
+            city=effective_city,
+            explicit_district="" if city_corrected else item.district,
             address=item.address,
             category_hint=item.category_hint,
             purpose_hint=item.purpose_hint,
@@ -445,11 +482,52 @@ class AuctionDB:
         effective_address = item.address or item.title
         effective_area = item.area_sqm if item.area_sqm is not None else parsed.area_sqm
 
-        # 1. Upsert property
-        row = self.conn.execute(
-            "SELECT * FROM properties WHERE property_key = ?",
-            (parsed.property_key,),
+        existing_round = self.conn.execute(
+            "SELECT * FROM auction_rounds WHERE platform = ? AND item_id = ?",
+            (item.platform, item.item_id),
         ).fetchone()
+
+        # Guard against cross-city hijacking of an existing round
+        preserved_property_row = None
+        if existing_round is not None:
+            old_prop = self.conn.execute(
+                "SELECT * FROM properties WHERE id = ?",
+                (existing_round["property_id"],),
+            ).fetchone()
+            if old_prop is not None and old_prop["property_key"] != parsed.property_key:
+                old_city_clean = (old_prop["city"] or "").replace("市", "").strip()
+                old_inferred = infer_city_from_text(
+                    old_prop["normalized_address"] or "",
+                    fallback_city="",
+                ) or infer_city_from_text(
+                    old_prop["address"] or "",
+                    fallback_city=old_city_clean,
+                )
+                if (
+                    old_city_clean
+                    and effective_city_clean
+                    and old_city_clean != effective_city_clean
+                    and old_city_clean == old_inferred
+                ):
+                    logger.warning(
+                        "阻止跨城劫持已有轮次: platform=%s item_id=%s keep property_id=%s(%s) ignore incoming city=%s",
+                        item.platform,
+                        item.item_id,
+                        old_prop["id"],
+                        old_city_clean,
+                        effective_city_clean,
+                    )
+                    preserved_property_row = old_prop
+
+        # 1. Upsert property
+        row = (
+            preserved_property_row
+            if preserved_property_row is not None
+            else self.conn.execute(
+                "SELECT * FROM properties WHERE property_key = ?",
+                (parsed.property_key,),
+            ).fetchone()
+        )
 
         property_created = False
         if row is None:
@@ -465,7 +543,7 @@ class AuctionDB:
                 (
                     parsed.property_key,
                     item.province,
-                    item.city,
+                    effective_city,
                     parsed.district,
                     effective_community,
                     parsed.normalized_address,
@@ -486,43 +564,44 @@ class AuctionDB:
         else:
             property_id = int(row["id"])
             area_sqm = row["area_sqm"] if row["area_sqm"] is not None else effective_area
-            district = row["district"] or parsed.district
-            community = row["community_name"] or effective_community
-            prop_type = row["property_type"] if row["property_type"] != "other" else parsed.property_type
-            existing_tags = json.loads(row["risk_tags_json"] or "[]")
-            merged_tags = list(dict.fromkeys(existing_tags + parsed.risk_tags))
-            risk_rank = {"low": 0, "medium": 1, "high": 2}
-            merged_risk_level = (
-                row["risk_level"]
-                if risk_rank.get(row["risk_level"], 0) >= risk_rank.get(parsed.risk_level, 0)
-                else parsed.risk_level
-            )
+            if preserved_property_row is None:
+                district = row["district"] or parsed.district
+                community = row["community_name"] or effective_community
+                prop_type = row["property_type"] if row["property_type"] != "other" else parsed.property_type
+                existing_tags = json.loads(row["risk_tags_json"] or "[]")
+                merged_tags = list(dict.fromkeys(existing_tags + parsed.risk_tags))
+                risk_rank = {"low": 0, "medium": 1, "high": 2}
+                merged_risk_level = (
+                    row["risk_level"]
+                    if risk_rank.get(row["risk_level"], 0) >= risk_rank.get(parsed.risk_level, 0)
+                    else parsed.risk_level
+                )
 
-            self.conn.execute(
-                """
-                UPDATE properties
-                SET district = ?,
-                    community_name = ?,
-                    property_type = ?,
-                    is_partial_share = MAX(is_partial_share, ?),
-                    area_sqm = ?,
-                    risk_tags_json = ?,
-                    risk_level = ?,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    district,
-                    community,
-                    prop_type,
-                    int(parsed.is_partial_share),
-                    area_sqm,
-                    json.dumps(merged_tags, ensure_ascii=False),
-                    merged_risk_level,
-                    ts,
-                    property_id,
-                ),
-            )
+                self.conn.execute(
+                    """
+                    UPDATE properties
+                    SET district = ?,
+                        community_name = ?,
+                        property_type = ?,
+                        is_partial_share = MAX(is_partial_share, ?),
+                        area_sqm = ?,
+                        risk_tags_json = ?,
+                        risk_level = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        district,
+                        community,
+                        prop_type,
+                        int(parsed.is_partial_share),
+                        area_sqm,
+                        json.dumps(merged_tags, ensure_ascii=False),
+                        merged_risk_level,
+                        ts,
+                        property_id,
+                    ),
+                )
 
         # 2. Upsert auction_round
         stage = normalize_stage(item.stage, item.title)
@@ -530,13 +609,9 @@ class AuctionDB:
         start_time = normalize_datetime(item.start_time)
         end_time = normalize_datetime(item.end_time)
         ref_price = item.current_price if item.current_price is not None else item.initial_price
-        discount_rate = _calc_discount(ref_price, item.consult_price)
+        item_consult = _positive_price(item.consult_price) or extract_consult_price_from_raw(item.raw_payload)
+        discount_rate = _calc_discount(ref_price, item_consult)
         unit_price = _calc_unit_price(ref_price, area_sqm)
-
-        existing_round = self.conn.execute(
-            "SELECT * FROM auction_rounds WHERE platform = ? AND item_id = ?",
-            (item.platform, item.item_id),
-        ).fetchone()
 
         if existing_round is None:
             cur = self.conn.execute(
@@ -558,7 +633,7 @@ class AuctionDB:
                     status,
                     item.initial_price,
                     item.current_price,
-                    item.consult_price,
+                    item_consult,
                     item.deposit_price,
                     discount_rate,
                     unit_price,
@@ -581,7 +656,11 @@ class AuctionDB:
             new_status = status if status != "unknown" else existing_round["status"]
             new_initial = item.initial_price if item.initial_price is not None else existing_round["initial_price"]
             new_current = item.current_price if item.current_price is not None else existing_round["current_price"]
-            new_consult = item.consult_price if item.consult_price is not None else existing_round["consult_price"]
+            new_consult = (
+                item_consult
+                if item_consult is not None
+                else _positive_price(existing_round["consult_price"])
+            )
             new_deposit = item.deposit_price if item.deposit_price is not None else existing_round["deposit_price"]
             new_bid = item.bid_count if item.bid_count is not None else existing_round["bid_count"]
             new_apply = item.apply_count if item.apply_count is not None else existing_round["apply_count"]
@@ -771,15 +850,6 @@ class AuctionDB:
                 and new_stage != "变卖"
             ):
                 new_current = new_initial
-        new_consult = detail.consult_price if detail.consult_price is not None else row["consult_price"]
-        new_deposit = detail.deposit_price if detail.deposit_price is not None else row["deposit_price"]
-        new_apply = detail.apply_count if detail.apply_count is not None else row["apply_count"]
-        new_watch = detail.watch_count if detail.watch_count is not None else row["watch_count"]
-        new_start = normalize_datetime(detail.start_time) or row["start_time"]
-        new_end = normalize_datetime(detail.end_time) or row["end_time"]
-        new_court = detail.court_name or row["court_name"]
-        ref_price = new_current if new_current is not None else new_initial
-
         notice_is_placeholder = (
             bool(detail.notice_text)
             and "加载中" in detail.notice_text
@@ -787,6 +857,22 @@ class AuctionDB:
         )
         effective_notice = "" if notice_is_placeholder else detail.notice_text
         fetched_ts = None if notice_is_placeholder else ts
+
+        new_consult = (
+            _positive_price(detail.consult_price)
+            or _positive_price(row["consult_price"])
+            or extract_consult_price(
+                f"{effective_notice}\n{detail.survey_text or ''}",
+                reference_price=new_initial or new_current,
+            )
+        )
+        new_deposit = detail.deposit_price if detail.deposit_price is not None else row["deposit_price"]
+        new_apply = detail.apply_count if detail.apply_count is not None else row["apply_count"]
+        new_watch = detail.watch_count if detail.watch_count is not None else row["watch_count"]
+        new_start = normalize_datetime(detail.start_time) or row["start_time"]
+        new_end = normalize_datetime(detail.end_time) or row["end_time"]
+        new_court = detail.court_name or row["court_name"]
+        ref_price = new_current if new_current is not None else new_initial
 
         self.conn.execute(
             """
@@ -1421,7 +1507,75 @@ class AuctionDB:
 
         if areas_filled or unit_prices_filled:
             self.conn.commit()
-        return {"areas_filled": areas_filled, "unit_prices_filled": unit_prices_filled}
+        consult_res = self.recompute_missing_consult_prices()
+        return {
+            "areas_filled": areas_filled,
+            "unit_prices_filled": unit_prices_filled,
+            "consult_prices_filled": consult_res["consult_prices_filled"],
+        }
+
+    def recompute_missing_consult_prices(self) -> dict[str, int]:
+        """Clear non-positive consult_price (<=0) and backfill missing values from raw_json/notice text."""
+        cur_zero = self.conn.execute(
+            """
+            UPDATE auction_rounds
+            SET consult_price = NULL,
+                discount_rate = NULL
+            WHERE consult_price IS NOT NULL AND consult_price <= 0
+            """
+        )
+        zeros_cleared = int(cur_zero.rowcount or 0)
+
+        rows = self.conn.execute(
+            """
+            SELECT id, initial_price, current_price, consult_price, discount_rate,
+                   raw_json, notice_text, survey_text
+            FROM auction_rounds
+            WHERE consult_price IS NULL OR (consult_price > 0 AND discount_rate IS NULL)
+            """
+        ).fetchall()
+
+        consult_prices_filled = 0
+        discounts_filled = 0
+        for row in rows:
+            consult = _positive_price(row["consult_price"])
+            new_consult_found = False
+            if consult is None:
+                consult = extract_consult_price_from_raw(row["raw_json"])
+                if consult is None:
+                    text = f"{row['notice_text'] or ''}\n{row['survey_text'] or ''}"
+                    if text.strip():
+                        consult = extract_consult_price(
+                            text,
+                            reference_price=row["initial_price"] or row["current_price"],
+                        )
+                if consult is not None:
+                    new_consult_found = True
+
+            if consult is not None:
+                ref_price = row["current_price"] if row["current_price"] is not None else row["initial_price"]
+                new_discount = _calc_discount(ref_price, consult)
+                if new_consult_found or (new_discount is not None and row["discount_rate"] is None):
+                    self.conn.execute(
+                        """
+                        UPDATE auction_rounds
+                        SET consult_price = ?, discount_rate = ?
+                        WHERE id = ?
+                        """,
+                        (consult, new_discount, int(row["id"])),
+                    )
+                    if new_consult_found:
+                        consult_prices_filled += 1
+                    if new_discount is not None:
+                        discounts_filled += 1
+
+        if zeros_cleared or consult_prices_filled or discounts_filled:
+            self.conn.commit()
+        return {
+            "zeros_cleared": zeros_cleared,
+            "consult_prices_filled": consult_prices_filled,
+            "discounts_filled": discounts_filled,
+        }
 
     def _has_table(self, table_name: str) -> bool:
         row = self.conn.execute(
@@ -1699,3 +1853,376 @@ class AuctionDB:
             )
             result.append(item)
         return result
+
+    def repair_split_properties(self, *, dry_run: bool = False) -> dict[str, int | bool]:
+        """Merge properties split by cross-city mislabeling/prefix drift and remove orphan properties.
+
+        Uses ``normalized_address`` first when inferring the true city so that
+        properties whose display ``address`` was corrupted by detail enrichment
+        are not misclassified.
+        """
+        has_watched = self._has_table("watched_properties")
+        watched_ids: set[int] = (
+            {
+                int(r["property_id"])
+                for r in self.conn.execute("SELECT property_id FROM watched_properties").fetchall()
+            }
+            if has_watched
+            else set()
+        )
+        round_counts: dict[int, int] = {
+            int(r["property_id"]): int(r["cnt"])
+            for r in self.conn.execute(
+                "SELECT property_id, COUNT(*) AS cnt FROM auction_rounds GROUP BY property_id"
+            ).fetchall()
+        }
+        prop_rows = [dict(r) for r in self.conn.execute("SELECT * FROM properties ORDER BY id ASC").fetchall()]
+
+        # Group properties by (province, inferred_city, canonical_normalized_address)
+        groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        computed: dict[int, tuple[str, str, str]] = {}
+        for p in prop_rows:
+            pid = int(p["id"])
+            prov = (p["province"] or "").strip()
+            recorded_city = (p["city"] or "").replace("市", "").strip()
+            norm_addr = (p["normalized_address"] or "").strip()
+            raw_addr = (p["address"] or "").strip()
+
+            inferred_city = infer_city_from_text(norm_addr, fallback_city="")
+            if not inferred_city:
+                inferred_city = infer_city_from_text(raw_addr, fallback_city=recorded_city)
+            inferred_city = (inferred_city or recorded_city).replace("市", "").strip()
+
+            canonical_norm = (
+                normalize_address_for_key("", address=norm_addr, province=prov, city=inferred_city)
+                if norm_addr
+                else ""
+            )
+            canonical_key = build_property_key(
+                prov,
+                inferred_city,
+                canonical_norm,
+                fallback_item_id=str(pid),
+            )
+            computed[pid] = (inferred_city, canonical_norm, canonical_key)
+
+            if canonical_norm:
+                groups.setdefault((prov.replace("省", "").strip(), inferred_city, canonical_norm), []).append(p)
+
+        merged_groups = 0
+        merged_properties = 0
+        rounds_moved = 0
+        cities_fixed = 0
+        keys_normalized = 0
+        deleted_ids: set[int] = set()
+        merged_primary_ids: set[int] = set()
+        risk_rank = {"low": 0, "medium": 1, "high": 2}
+        ts = now_str()
+
+        # Pre-compute which properties are pure orphans (not part of any active/watched merge group)
+        active_group_member_ids: set[int] = set()
+        for members in groups.values():
+            if len(members) > 1 and any(
+                round_counts.get(int(m["id"]), 0) > 0 or int(m["id"]) in watched_ids
+                for m in members
+            ):
+                for m in members:
+                    active_group_member_ids.add(int(m["id"]))
+
+        initial_orphan_ids = [
+            int(p["id"])
+            for p in prop_rows
+            if int(p["id"]) not in active_group_member_ids
+            and round_counts.get(int(p["id"]), 0) == 0
+            and int(p["id"]) not in watched_ids
+        ]
+
+        try:
+            # Pass 0: remove standalone/all-orphan properties first to free their property_keys
+            orphans_deleted = len(initial_orphan_ids)
+            deleted_ids.update(initial_orphan_ids)
+            if not dry_run and initial_orphan_ids:
+                for chunk in _iter_chunks(initial_orphan_ids):
+                    placeholders = ",".join("?" for _ in chunk)
+                    self.conn.execute(f"DELETE FROM properties WHERE id IN ({placeholders})", chunk)
+
+            # Pass 1: merge split groups (len > 1 with at least one round or watched member)
+            pending_primary_updates: list[tuple[int, str, str, str, str, str, str, int, str, Any, str, str, str]] = []
+            for (_, inferred_city, canonical_norm), members in groups.items():
+                if len(members) <= 1:
+                    continue
+                if not any(
+                    round_counts.get(int(m["id"]), 0) > 0 or int(m["id"]) in watched_ids
+                    for m in members
+                ):
+                    continue
+                members_sorted = sorted(
+                    members,
+                    key=lambda m: (
+                        0 if (m["city"] or "").replace("市", "").strip() == inferred_city else 1,
+                        0 if int(m["id"]) in watched_ids else 1,
+                        -round_counts.get(int(m["id"]), 0),
+                        int(m["id"]),
+                    ),
+                )
+                primary = members_sorted[0]
+                primary_id = int(primary["id"])
+                secondaries = members_sorted[1:]
+                _, _, canonical_key = computed[primary_id]
+
+                merged_primary_ids.add(primary_id)
+                merged_groups += 1
+                merged_properties += len(secondaries)
+
+                # Accumulate merged fields onto primary
+                merged_tags: list[str] = []
+                merged_risk = str(primary.get("risk_level") or "low")
+                merged_area = primary.get("area_sqm")
+                merged_partial = int(primary.get("is_partial_share") or 0)
+                merged_share = primary.get("ownership_share") or "100%"
+                merged_type = str(primary.get("property_type") or "other")
+                merged_community = str(primary.get("community_name") or "")
+                merged_district = str(primary.get("district") or "")
+                merged_first_seen = str(primary.get("first_seen_at") or ts)
+
+                for m in members_sorted:
+                    try:
+                        tags = json.loads(m.get("risk_tags_json") or "[]")
+                        if isinstance(tags, list):
+                            for t in tags:
+                                if t not in merged_tags:
+                                    merged_tags.append(t)
+                    except json.JSONDecodeError:
+                        pass
+                    m_risk = str(m.get("risk_level") or "low")
+                    if risk_rank.get(m_risk, 0) > risk_rank.get(merged_risk, 0):
+                        merged_risk = m_risk
+                    if merged_area is None and m.get("area_sqm") is not None:
+                        merged_area = m.get("area_sqm")
+                    if int(m.get("is_partial_share") or 0) > merged_partial:
+                        merged_partial = int(m.get("is_partial_share") or 0)
+                        if m.get("ownership_share"):
+                            merged_share = m["ownership_share"]
+                    if merged_type == "other" and m.get("property_type") and m["property_type"] != "other":
+                        merged_type = str(m["property_type"])
+                    if not merged_community and m.get("community_name"):
+                        merged_community = str(m["community_name"])
+                    m_first = str(m.get("first_seen_at") or "")
+                    if m_first and (not merged_first_seen or m_first < merged_first_seen):
+                        merged_first_seen = m_first
+
+                re_district = extract_district(
+                    f"{primary.get('address') or ''} {canonical_norm}",
+                    city=inferred_city,
+                )
+                if re_district:
+                    merged_district = re_district
+
+                primary_recorded_city = (primary.get("city") or "").replace("市", "").strip()
+                if primary_recorded_city != inferred_city:
+                    cities_fixed += 1
+                if (
+                    primary.get("property_key") != canonical_key
+                    or primary.get("normalized_address") != canonical_norm
+                ):
+                    keys_normalized += 1
+
+                for sec in secondaries:
+                    sec_id = int(sec["id"])
+                    sec_rounds = round_counts.get(sec_id, 0)
+                    rounds_moved += sec_rounds
+                    deleted_ids.add(sec_id)
+
+                    # Keep in-memory state identical between dry_run=True and dry_run=False
+                    if sec_rounds > 0:
+                        round_counts[primary_id] = round_counts.get(primary_id, 0) + sec_rounds
+                        round_counts[sec_id] = 0
+                    sec_was_watched = has_watched and sec_id in watched_ids
+                    primary_was_watched = has_watched and primary_id in watched_ids
+                    if sec_was_watched:
+                        watched_ids.discard(sec_id)
+                        watched_ids.add(primary_id)
+
+                    if not dry_run:
+                        if sec_rounds > 0:
+                            self.conn.execute(
+                                "UPDATE auction_rounds SET property_id = ? WHERE property_id = ?",
+                                (primary_id, sec_id),
+                            )
+
+                        if sec_was_watched:
+                            if not primary_was_watched:
+                                self.conn.execute(
+                                    "UPDATE watched_properties SET property_id = ?, updated_at = ? WHERE property_id = ?",
+                                    (primary_id, ts, sec_id),
+                                )
+                            else:
+                                p_watch = self.conn.execute(
+                                    "SELECT note, target_price FROM watched_properties WHERE property_id = ?",
+                                    (primary_id,),
+                                ).fetchone()
+                                s_watch = self.conn.execute(
+                                    "SELECT note, target_price FROM watched_properties WHERE property_id = ?",
+                                    (sec_id,),
+                                ).fetchone()
+                                if p_watch and s_watch:
+                                    p_note = (p_watch["note"] or "").strip()
+                                    s_note = (s_watch["note"] or "").strip()
+                                    if p_note and s_note and s_note != p_note:
+                                        new_note = f"{p_note}\n{s_note}"[:_MAX_WATCH_NOTE_LEN]
+                                    else:
+                                        new_note = p_note or s_note
+                                    new_target = (
+                                        p_watch["target_price"]
+                                        if p_watch["target_price"] is not None
+                                        else s_watch["target_price"]
+                                    )
+                                    self.conn.execute(
+                                        "UPDATE watched_properties SET note = ?, target_price = ?, updated_at = ? WHERE property_id = ?",
+                                        (new_note, new_target, ts, primary_id),
+                                    )
+                                self.conn.execute(
+                                    "DELETE FROM watched_properties WHERE property_id = ?",
+                                    (sec_id,),
+                                )
+
+                        self.conn.execute("DELETE FROM properties WHERE id = ?", (sec_id,))
+
+                pending_primary_updates.append(
+                    (
+                        primary_id,
+                        canonical_key,
+                        inferred_city,
+                        merged_district,
+                        merged_community,
+                        canonical_norm,
+                        merged_type,
+                        merged_partial,
+                        merged_share,
+                        merged_area,
+                        json.dumps(merged_tags, ensure_ascii=False),
+                        merged_risk,
+                        merged_first_seen,
+                    )
+                )
+
+            # Pass 2: collect single-member properties needing city or normalized key fixes
+            pending_single_updates: list[tuple[int, str, str, str, str]] = []
+            for p in prop_rows:
+                pid = int(p["id"])
+                if pid in deleted_ids or pid in merged_primary_ids:
+                    continue
+                if round_counts.get(pid, 0) == 0 and pid not in watched_ids:
+                    continue
+                inferred_city, canonical_norm, canonical_key = computed[pid]
+                recorded_city = (p.get("city") or "").replace("市", "").strip()
+                need_city_fix = bool(inferred_city and recorded_city != inferred_city)
+                # Preserve existing property_key when normalized_address is empty
+                target_key = canonical_key if canonical_norm else str(p.get("property_key") or "")
+                target_norm = canonical_norm if canonical_norm else str(p.get("normalized_address") or "")
+                need_key_fix = bool(
+                    canonical_norm
+                    and (p.get("property_key") != target_key or p.get("normalized_address") != target_norm)
+                )
+                if not need_city_fix and not need_key_fix:
+                    continue
+                if need_city_fix:
+                    cities_fixed += 1
+                if need_key_fix:
+                    keys_normalized += 1
+                new_district = (
+                    extract_district(f"{p.get('address') or ''} {target_norm}", city=inferred_city)
+                    or p.get("district")
+                    or ""
+                )
+                pending_single_updates.append((pid, target_key, inferred_city, new_district, target_norm))
+
+            # Apply key/attribute updates using a two-phase temporary key to avoid UNIQUE(property_key) collisions
+            if not dry_run:
+                all_key_update_pids = [u[0] for u in pending_primary_updates] + [u[0] for u in pending_single_updates]
+                for pid in all_key_update_pids:
+                    self.conn.execute(
+                        "UPDATE properties SET property_key = ? WHERE id = ?",
+                        (f"__fph_repair_tmp_{pid}", pid),
+                    )
+
+                for (
+                    primary_id,
+                    canonical_key,
+                    inferred_city,
+                    merged_district,
+                    merged_community,
+                    canonical_norm,
+                    merged_type,
+                    merged_partial,
+                    merged_share,
+                    merged_area,
+                    merged_tags_json,
+                    merged_risk,
+                    merged_first_seen,
+                ) in pending_primary_updates:
+                    self.conn.execute(
+                        """
+                        UPDATE properties
+                        SET property_key = ?,
+                            city = ?,
+                            district = ?,
+                            community_name = ?,
+                            normalized_address = ?,
+                            property_type = ?,
+                            is_partial_share = ?,
+                            ownership_share = ?,
+                            area_sqm = ?,
+                            risk_tags_json = ?,
+                            risk_level = ?,
+                            first_seen_at = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            canonical_key,
+                            inferred_city,
+                            merged_district,
+                            merged_community,
+                            canonical_norm,
+                            merged_type,
+                            merged_partial,
+                            merged_share,
+                            merged_area,
+                            merged_tags_json,
+                            merged_risk,
+                            merged_first_seen,
+                            ts,
+                            primary_id,
+                        ),
+                    )
+
+                for pid, target_key, inferred_city, new_district, target_norm in pending_single_updates:
+                    self.conn.execute(
+                        """
+                        UPDATE properties
+                        SET property_key = ?,
+                            city = ?,
+                            district = ?,
+                            normalized_address = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (target_key, inferred_city, new_district, target_norm, ts, pid),
+                    )
+
+                self.conn.commit()
+        except Exception:
+            if not dry_run:
+                self.conn.rollback()
+            raise
+
+        return {
+            "dry_run": dry_run,
+            "merged_groups": merged_groups,
+            "merged_properties": merged_properties,
+            "rounds_moved": rounds_moved,
+            "cities_fixed": cities_fixed,
+            "keys_normalized": keys_normalized,
+            "orphans_deleted": orphans_deleted,
+        }

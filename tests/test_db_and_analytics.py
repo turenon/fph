@@ -1100,6 +1100,343 @@ ended_refresh_window_days = 15
             self.assertEqual(ro.get_watch_map([1]), {})
             self.assertEqual(ro.list_watched_properties(), [])
 
+    def test_consult_price_zero_guard_and_recompute_backfill(self) -> None:
+        # 1. List item with consult_price=0.0 and raw marketPrice>0 extracts marketPrice
+        _, tb_rid, _ = self.db.upsert_list_item(
+            RawAuctionItem(
+                platform="taobao",
+                item_id="cp_tb_1",
+                url="https://sf-item.taobao.com/sf_item/cp_tb_1.htm",
+                title="福州市晋安区大景城三期40#楼202单元",
+                province="福建",
+                city="福州",
+                status="upcoming",
+                initial_price=750_000,
+                current_price=750_000,
+                consult_price=0.0,
+                raw_payload={"consultPrice": 0, "marketPrice": 1_061_084.72},
+            )
+        )
+        row_tb = self.db.conn.execute(
+            "SELECT consult_price, discount_rate FROM auction_rounds WHERE id = ?", (tb_rid,)
+        ).fetchone()
+        self.assertAlmostEqual(row_tb["consult_price"], 1_061_084.72)
+        self.assertAlmostEqual(row_tb["discount_rate"], round(750_000 / 1_061_084.72, 4))
+
+        # Subsequent sync with consult_price=0.0 and empty raw must NOT overwrite positive consult_price
+        self.db.upsert_list_item(
+            RawAuctionItem(
+                platform="taobao",
+                item_id="cp_tb_1",
+                url="https://sf-item.taobao.com/sf_item/cp_tb_1.htm",
+                title="福州市晋安区大景城三期40#楼202单元",
+                province="福建",
+                city="福州",
+                status="upcoming",
+                initial_price=750_000,
+                current_price=750_000,
+                consult_price=0.0,
+                raw_payload={},
+            )
+        )
+        row_tb2 = self.db.conn.execute(
+            "SELECT consult_price FROM auction_rounds WHERE id = ?", (tb_rid,)
+        ).fetchone()
+        self.assertAlmostEqual(row_tb2["consult_price"], 1_061_084.72)
+
+        # 2. JD item with assessmentPrice=0 -> apply_detail extracts 网络询价总价 and computes discount
+        _, jd_rid, _ = self.db.upsert_list_item(
+            RawAuctionItem(
+                platform="jd",
+                item_id="cp_jd_1",
+                url="https://paimai.jd.com/cp_jd_1",
+                title="福州市晋安区琴亭湖畔8#楼3101单元",
+                province="福建",
+                city="福州",
+                status="upcoming",
+                initial_price=1_320_000,
+                current_price=1_320_000,
+                consult_price=0.0,
+                raw_payload={"data": {"assessmentPrice": 0}},
+            )
+        )
+        row_jd_before = self.db.conn.execute(
+            "SELECT consult_price, discount_rate FROM auction_rounds WHERE id = ?", (jd_rid,)
+        ).fetchone()
+        self.assertIsNone(row_jd_before["consult_price"])
+        self.assertIsNone(row_jd_before["discount_rate"])
+
+        self.db.apply_detail(
+            RawAuctionDetail(
+                platform="jd",
+                item_id="cp_jd_1",
+                url="https://paimai.jd.com/cp_jd_1",
+                status="upcoming",
+                initial_price=1_320_000,
+                current_price=1_320_000,
+                consult_price=0.0,
+                notice_text="网络询价基准日\t2026年10月26日\n\t网络询价总价\t1883149.25元",
+            )
+        )
+        row_jd_after = self.db.conn.execute(
+            "SELECT consult_price, discount_rate FROM auction_rounds WHERE id = ?", (jd_rid,)
+        ).fetchone()
+        self.assertAlmostEqual(row_jd_after["consult_price"], 1_883_149.25)
+        self.assertAlmostEqual(row_jd_after["discount_rate"], round(1_320_000 / 1_883_149.25, 4))
+
+        # 3. Legacy rows with consult_price=0.0 are cleared and backfilled by recompute_missing_consult_prices
+        self.db.conn.execute(
+            "UPDATE auction_rounds SET consult_price = 0.0, discount_rate = NULL WHERE id = ?",
+            (jd_rid,),
+        )
+        self.db.conn.commit()
+        stats = self.db.recompute_missing_consult_prices()
+        self.assertEqual(stats["zeros_cleared"], 1)
+        self.assertEqual(stats["consult_prices_filled"], 1)
+        row_jd_re = self.db.conn.execute(
+            "SELECT consult_price, discount_rate FROM auction_rounds WHERE id = ?", (jd_rid,)
+        ).fetchone()
+        self.assertAlmostEqual(row_jd_re["consult_price"], 1_883_149.25)
+        self.assertAlmostEqual(row_jd_re["discount_rate"], round(1_320_000 / 1_883_149.25, 4))
+
+    def test_cross_city_hijack_guard_and_repair_split_properties(self) -> None:
+        # 1. Insert 1st round under Longyan
+        p_ly, r1_id, _ = self.db.upsert_list_item(
+            RawAuctionItem(
+                platform="jd",
+                item_id="311515686",
+                url="https://paimai.jd.com/311515686",
+                title="龙岩新罗区曹溪街道双龙路1号（龙岩万达广场D区）D2幢601的房产。",
+                province="福建",
+                city="龙岩",
+                stage="一拍",
+                status="failed",
+                initial_price=730_000,
+                current_price=730_000,
+                consult_price=912_500,
+            )
+        )
+        # Re-upserting the same item with mislabeled city='福州' must NOT split or hijack it
+        p_re, r1_re, created_re = self.db.upsert_list_item(
+            RawAuctionItem(
+                platform="jd",
+                item_id="311515686",
+                url="https://paimai.jd.com/311515686",
+                title="龙岩新罗区曹溪街道双龙路1号（龙岩万达广场D区）D2幢601的房产。",
+                province="福建",
+                city="福州",
+                stage="一拍",
+                status="failed",
+                initial_price=730_000,
+                current_price=730_000,
+            )
+        )
+        self.assertEqual(p_re, p_ly)
+        self.assertEqual(r1_re, r1_id)
+        self.assertFalse(created_re)
+
+        # 2. Simulate legacy split state (2nd round on watched Longyan prop, 1st round stuck on wrong Fuzhou prop + orphan)
+        p2, r2_id, _ = self.db.upsert_list_item(
+            RawAuctionItem(
+                platform="jd",
+                item_id="311727854",
+                url="https://paimai.jd.com/311727854",
+                title="龙岩新罗区曹溪街道双龙路1号（龙岩万达广场D区）D2幢601的房产。",
+                province="福建",
+                city="龙岩",
+                stage="二拍",
+                status="upcoming",
+                initial_price=584_000,
+                current_price=584_000,
+                consult_price=912_500,
+            )
+        )
+        self.assertEqual(p2, p_ly)
+        self.db.watch_property(p_ly, note="重点关注", target_price=550_000)
+
+        # Manually inject a legacy wrong-city duplicate property and move r1 there, plus an unrelated orphan
+        cur = self.db.conn.execute(
+            """
+            INSERT INTO properties (
+                property_key, province, city, district, community_name,
+                normalized_address, address, property_type, is_partial_share,
+                ownership_share, area_sqm, risk_tags_json, risk_level,
+                first_seen_at, updated_at
+            ) VALUES (?, '福建', '福州', '龙岩新罗区', '龙岩万达广场', ?, ?, 'residential', 0, '100%', 133.51, '["有人占用"]', 'high', '2026-11-27 23:13:06', '2026-11-29 21:08:44')
+            """,
+            (
+                "legacy_wrong_city_key",
+                "龙岩新罗区曹溪街道双龙路1号(龙岩万达广场d区)d2幢601的房产",
+                "福建龙岩市新罗区曹溪街道双龙路1号（龙岩万达广场D区）D2幢601",
+            ),
+        )
+        wrong_pid = int(cur.lastrowid)
+        self.db.conn.execute("UPDATE auction_rounds SET property_id = ? WHERE id = ?", (wrong_pid, r1_id))
+        self.db.conn.execute(
+            """
+            INSERT INTO properties (
+                property_key, province, city, district, community_name,
+                normalized_address, address, property_type, is_partial_share,
+                ownership_share, area_sqm, risk_tags_json, risk_level,
+                first_seen_at, updated_at
+            ) VALUES ('orphan_key_1', '福建', '福州', '龙岩市新罗区', '', '龙岩市新罗区孤儿路1号', '龙岩市新罗区孤儿路1号', 'residential', 0, '100%', NULL, '[]', 'low', '2026-11-27 23:13:06', '2026-11-27 23:13:06')
+            """
+        )
+        self.db.conn.commit()
+
+        # Dry-run reports changes without modifying DB
+        preview = self.db.repair_split_properties(dry_run=True)
+        self.assertTrue(preview["dry_run"])
+        self.assertEqual(preview["merged_groups"], 1)
+        self.assertEqual(preview["rounds_moved"], 1)
+        self.assertEqual(preview["orphans_deleted"], 1)
+
+        # Actual repair merges r1 back to p_ly, preserves watch metadata, deletes wrong_pid and orphan
+        repaired = self.db.repair_split_properties(dry_run=False)
+        self.assertFalse(repaired["dry_run"])
+        self.assertEqual(repaired["merged_groups"], 1)
+        self.assertEqual(repaired["rounds_moved"], 1)
+        self.assertEqual(repaired["orphans_deleted"], 1)
+
+        rounds_on_ly = self.db.conn.execute(
+            "SELECT item_id, stage FROM auction_rounds WHERE property_id = ? ORDER BY id",
+            (p_ly,),
+        ).fetchall()
+        self.assertEqual([(r["item_id"], r["stage"]) for r in rounds_on_ly], [("311515686", "一拍"), ("311727854", "二拍")])
+        watch_row = self.db.conn.execute(
+            "SELECT note, target_price FROM watched_properties WHERE property_id = ?",
+            (p_ly,),
+        ).fetchone()
+        self.assertEqual(watch_row["note"], "重点关注")
+        self.assertEqual(watch_row["target_price"], 550_000)
+
+        # Idempotent on second run
+        second = self.db.repair_split_properties(dry_run=False)
+        self.assertEqual(second["merged_groups"], 0)
+        self.assertEqual(second["rounds_moved"], 0)
+        self.assertEqual(second["orphans_deleted"], 0)
+
+    def test_repair_split_properties_dry_run_parity_dual_watch_and_empty_norm_addr(self) -> None:
+        # 1. Primary property has 0 rounds while secondary wrong-city property holds the round (5296/6664 pattern)
+        cur_p = self.db.conn.execute(
+            """
+            INSERT INTO properties (
+                property_key, province, city, district, community_name,
+                normalized_address, address, property_type, is_partial_share,
+                ownership_share, area_sqm, risk_tags_json, risk_level,
+                first_seen_at, updated_at
+            ) VALUES ('key_5296', '福建', '龙岩', '新罗区', '龙岩万嘉园',
+                      '新罗区南城小溪路11号(龙岩万嘉园)2幢101室',
+                      '龙岩市新罗区南城小溪路11号（龙岩万嘉园）2幢101室',
+                      'residential', 0, '100%', 110.0, '[]', 'low', '2026-11-25 11:33:06', '2026-11-25 11:33:06')
+            """
+        )
+        p_primary = int(cur_p.lastrowid)
+        cur_s = self.db.conn.execute(
+            """
+            INSERT INTO properties (
+                property_key, province, city, district, community_name,
+                normalized_address, address, property_type, is_partial_share,
+                ownership_share, area_sqm, risk_tags_json, risk_level,
+                first_seen_at, updated_at
+            ) VALUES ('key_6664', '福建', '福州', '龙岩市新罗区', '龙岩万嘉园',
+                      '龙岩市新罗区南城小溪路11号(龙岩万嘉园)2幢101室',
+                      '福建龙岩市新罗区南城小溪路11号（龙岩万嘉园）2幢101室',
+                      'residential', 0, '100%', 110.0, '["有人占用"]', 'high', '2026-11-27 23:13:06', '2026-11-27 23:13:06')
+            """
+        )
+        p_sec = int(cur_s.lastrowid)
+        self.db.conn.execute(
+            """
+            INSERT INTO auction_rounds (
+                property_id, platform, item_id, url, title, stage, status,
+                first_seen_at, last_seen_at
+            ) VALUES (?, 'jd', '311266695', 'https://paimai.jd.com/311266695',
+                      '龙岩市新罗区南城小溪路11号（龙岩万嘉园）2幢101室', '变卖', 'failed',
+                      '2026-11-25 11:33:06', '2026-11-29 21:08:27')
+            """,
+            (p_sec,),
+        )
+        # Dual watch notes must be concatenated instead of dropping secondary note
+        self.db.watch_property(p_primary, note="主备注", target_price=None)
+        self.db.watch_property(p_sec, note="次备注", target_price=480_000)
+
+        # 2. Empty normalized_address property with wrong city: Pass 2 fixes city but preserves property_key
+        cur_empty = self.db.conn.execute(
+            """
+            INSERT INTO properties (
+                property_key, province, city, district, community_name,
+                normalized_address, address, property_type, is_partial_share,
+                ownership_share, area_sqm, risk_tags_json, risk_level,
+                first_seen_at, updated_at
+            ) VALUES ('fallback_item_key_keep', '福建', '福州', '', '',
+                      '', '龙岩市新罗区无归一化地址测试',
+                      'residential', 0, '100%', 90.0, '[]', 'low', '2026-11-26 10:00:00', '2026-11-26 10:00:00')
+            """
+        )
+        p_empty = int(cur_empty.lastrowid)
+        self.db.conn.execute(
+            """
+            INSERT INTO auction_rounds (
+                property_id, platform, item_id, url, title, stage, status,
+                first_seen_at, last_seen_at
+            ) VALUES (?, 'jd', '999001', 'https://paimai.jd.com/999001', '空地址测试', '一拍', 'upcoming',
+                      '2026-11-26 10:00:00', '2026-11-26 10:00:00')
+            """,
+            (p_empty,),
+        )
+        self.db.conn.commit()
+
+        preview = self.db.repair_split_properties(dry_run=True)
+        actual = self.db.repair_split_properties(dry_run=False)
+        for field in ("merged_groups", "merged_properties", "rounds_moved", "cities_fixed", "keys_normalized", "orphans_deleted"):
+            self.assertEqual(preview[field], actual[field], msg=f"dry_run mismatch on {field}")
+        self.assertEqual(actual["orphans_deleted"], 0)
+        self.assertEqual(actual["merged_groups"], 1)
+        self.assertEqual(actual["rounds_moved"], 1)
+
+        # Dual watch note and target_price preserved
+        w = self.db.conn.execute(
+            "SELECT note, target_price FROM watched_properties WHERE property_id = ?",
+            (p_primary,),
+        ).fetchone()
+        self.assertIn("主备注", w["note"])
+        self.assertIn("次备注", w["note"])
+        self.assertEqual(w["target_price"], 480_000)
+
+        # Empty normalized_address kept original property_key while city fixed to 龙岩
+        empty_row = self.db.conn.execute(
+            "SELECT property_key, city FROM properties WHERE id = ?",
+            (p_empty,),
+        ).fetchone()
+        self.assertEqual(empty_row["property_key"], "fallback_item_key_keep")
+        self.assertEqual(empty_row["city"], "龙岩")
+
+    def test_init_schema_does_not_auto_scan_consult_prices(self) -> None:
+        self.db.upsert_list_item(
+            RawAuctionItem(
+                platform="jd",
+                item_id="no_auto_scan_1",
+                url="https://paimai.jd.com/no_auto_scan_1",
+                title="福州市鼓楼区五四路测试小区1幢101室",
+                province="福建",
+                city="福州",
+                status="upcoming",
+                initial_price=1_000_000,
+                current_price=1_000_000,
+            )
+        )
+        self.db.conn.execute(
+            "UPDATE auction_rounds SET consult_price = 0.0 WHERE item_id = 'no_auto_scan_1'"
+        )
+        self.db.conn.commit()
+        # Re-opening DB must NOT trigger full-table consult_price recomputation
+        with AuctionDB(self.db.db_path) as db2:
+            row = db2.conn.execute(
+                "SELECT consult_price FROM auction_rounds WHERE item_id = 'no_auto_scan_1'"
+            ).fetchone()
+            self.assertEqual(row["consult_price"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

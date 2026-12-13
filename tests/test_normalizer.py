@@ -7,8 +7,12 @@ from fph.normalizer import (
     TERMINAL_STATUSES,
     classify_property_type,
     extract_area_sqm,
+    extract_consult_price,
+    extract_consult_price_from_raw,
     extract_district,
     extract_risk_tags,
+    infer_city_from_text,
+    normalize_address_for_key,
     normalize_datetime,
     normalize_status,
     parse_price_yuan,
@@ -225,6 +229,102 @@ class NormalizerTest(unittest.TestCase):
             category_hint="50025969",
         )
         self.assertEqual(ptype, "parking")
+
+    def test_consult_price_zero_filtering_raw_and_notice_extraction(self) -> None:
+        # 1. Zero/non-positive prices normalize to None by default
+        self.assertIsNone(parse_price_yuan(0))
+        self.assertIsNone(parse_price_yuan(0.0))
+        self.assertIsNone(parse_price_yuan("0"))
+        self.assertIsNone(parse_price_yuan("0.00万"))
+        self.assertEqual(parse_price_yuan(0, allow_zero=True), 0.0)
+
+        # 2. Structured raw_json fallback (Taobao consultPrice=0 -> marketPrice>0)
+        self.assertEqual(
+            extract_consult_price_from_raw({"consultPrice": 0, "marketPrice": 1061084.72}),
+            1061084.72,
+        )
+        self.assertEqual(
+            extract_consult_price_from_raw('{"data": {"assessmentPrice": 0, "marketPrice": 1500000}}'),
+            1500000.0,
+        )
+        self.assertIsNone(extract_consult_price_from_raw({"data": {"assessmentPrice": 0}}))
+
+        # 3. Notice / survey text extraction for judicial inquiry/valuation tables
+        self.assertEqual(
+            extract_consult_price("网络询价基准日\t2026年10月26日\n\t网络询价总价\t1883149.25元", reference_price=1320000),
+            1883149.25,
+        )
+        self.assertEqual(
+            extract_consult_price("税务询价总价\t1522395元", reference_price=1070000),
+            1522395.0,
+        )
+        self.assertEqual(
+            extract_consult_price("标的物估值\t标的评估总价\t1061084.72元", reference_price=750000),
+            1061084.72,
+        )
+        self.assertEqual(
+            extract_consult_price("标的询价总价\t2715493.97元", reference_price=1910000),
+            2715493.97,
+        )
+        self.assertEqual(
+            extract_consult_price("询价价格：70.521605万元，起拍价：40万元", reference_price=400000),
+            705216.05,
+        )
+        # Out-of-range noisy text price (e.g. polluted 70.5w vs 238w initial price) is rejected
+        self.assertIsNone(
+            extract_consult_price("询价价格：70.521605万元", reference_price=2380000)
+        )
+
+    def test_infer_city_and_bare_city_district_prefix_normalization(self) -> None:
+        self.assertEqual(
+            infer_city_from_text(
+                "龙岩新罗区曹溪街道双龙路1号（龙岩万达广场D区）D2幢601的房产。",
+                fallback_city="福州",
+            ),
+            "龙岩",
+        )
+        self.assertEqual(
+            infer_city_from_text(
+                "武平县平川街道城南村草鞋坡坑3层304室（北大园）",
+                fallback_city="福州",
+            ),
+            "龙岩",
+        )
+        self.assertEqual(
+            infer_city_from_text("福州市仓山区金山街道某花园3幢101室", fallback_city="龙岩"),
+            "福州",
+        )
+        # No city signal falls back cleanly
+        self.assertEqual(infer_city_from_text("高新区某路10号3幢201室", fallback_city="福州"), "福州")
+        # Cross-province duplicate district ('南京市鼓楼区') must NOT be misclassified as 福州
+        self.assertEqual(infer_city_from_text("江苏省南京市鼓楼区某路8号", fallback_city="龙岩"), "龙岩")
+        self.assertEqual(infer_city_from_text("福建省厦门市思明区某小区1幢101", fallback_city="福州"), "福州")
+        # Known county-level cities with leading words & common '市' phrases must still infer accurately
+        self.assertEqual(infer_city_from_text("位于福清市音西街道某小区2幢301室", fallback_city="龙岩"), "福州")
+        self.assertEqual(infer_city_from_text("福建省漳平市菁城街道某花园1幢101室", fallback_city="福州"), "龙岩")
+        self.assertEqual(infer_city_from_text("武平县农贸市场旁3层304室", fallback_city="福州"), "龙岩")
+        self.assertEqual(infer_city_from_text("新罗区市中心花园5幢601室", fallback_city="福州"), "龙岩")
+        self.assertEqual(infer_city_from_text("连江县市民广场旁8幢202室", fallback_city="龙岩"), "福州")
+        self.assertEqual(infer_city_from_text("鼓楼区市政府宿舍3幢501室", fallback_city="龙岩"), "福州")
+        # Consult price with 人民币 prefix
+        self.assertEqual(
+            extract_consult_price("评估价：人民币1883149.25元", reference_price=1320000),
+            1883149.25,
+        )
+
+        # Bare city + district ('龙岩新罗区...') and '龙岩市新罗区...' normalize to the same key
+        a1 = normalize_address_for_key(
+            "龙岩新罗区曹溪街道双龙路1号（龙岩万达广场D区）D2幢601的房产。",
+            province="福建",
+            city="龙岩",
+        )
+        a2 = normalize_address_for_key(
+            "龙岩市新罗区曹溪街道双龙路1号（龙岩万达广场D区）D2幢601的房产。",
+            province="福建",
+            city="龙岩",
+        )
+        self.assertEqual(a1, a2)
+        self.assertTrue(a1.startswith("新罗区"))
 
 
 if __name__ == "__main__":

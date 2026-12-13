@@ -521,6 +521,67 @@ class JdEgoAndMultiPlatformTest(unittest.TestCase):
         close_providers([tb_prov, jd_prov], config=off_app_cfg)
         self.assertEqual(close_calls, [])
 
+    def test_jd_detail_extracts_inquiry_total_price_when_consult_is_zero(self) -> None:
+        def detail_runner(cmd: list[str], stdin_text: str, timeout: int) -> tuple[int, str, str]:
+            payload = {
+                "authRequired": False,
+                "currentUrl": "https://paimai.jd.com/311709318",
+                "title": "福州市晋安区新店镇南平东路123号琴亭湖畔8#楼3101单元",
+                "status": "即将开始",
+                "initialPrice": "1320000",
+                "currentPrice": "1320000",
+                "consultPrice": "0",
+                "noticeText": "网络询价基准日\t2026年10月26日\n\t网络询价总价\t1883149.25元",
+                "surveyText": "",
+            }
+            return 0, f"{MARKER_START}{json.dumps(payload, ensure_ascii=False)}{MARKER_END}", ""
+
+        prov = JdEgoProvider(ProviderConfig(task_space="jd-space"), runner=detail_runner)
+        detail = prov.fetch_detail("311709318", "https://paimai.jd.com/311709318")
+        self.assertAlmostEqual(detail.consult_price, 1_883_149.25)
+
+    def test_jd_fetch_list_page_skips_cross_city_contaminated_cards(self) -> None:
+        def list_runner(cmd: list[str], stdin_text: str, timeout: int) -> tuple[int, str, str]:
+            payload = {
+                "authRequired": False,
+                "currentUrl": "https://auction.jd.com/sifa_list.html?provinceId=16&cityId=1303",
+                "extractor": "dom-fallback",
+                "totalPages": 1,
+                "hasNext": False,
+                "items": [
+                    {
+                        "id": "311515686",
+                        "title": "龙岩新罗区曹溪街道双龙路1号（龙岩万达广场D区）D2幢601的房产。",
+                        "url": "https://paimai.jd.com/311515686",
+                        "status": "已流拍",
+                        "initialPrice": "730000",
+                        "currentPrice": "730000",
+                    },
+                    {
+                        "id": "311800001",
+                        "title": "福州市鼓楼区五四路某某花园3幢101室",
+                        "url": "https://paimai.jd.com/311800001",
+                        "status": "即将开始",
+                        "initialPrice": "1200000",
+                        "currentPrice": "1200000",
+                    },
+                ],
+            }
+            return 0, f"{MARKER_START}{json.dumps(payload, ensure_ascii=False)}{MARKER_END}", ""
+
+        region = RegionConfig(
+            name="福州市-住宅-京东",
+            provider="jd_ego",
+            province="福建",
+            city="福州",
+            jd_province_id="16",
+            jd_city_id="1303",
+            status_scopes=["active"],
+        )
+        prov = JdEgoProvider(ProviderConfig(task_space="jd-space"), runner=list_runner)
+        page = prov.fetch_list_page(region, status_scope="102", page=1)
+        self.assertEqual([it.item_id for it in page.items], ["311800001"])
+
 
 if __name__ == "__main__":
     unittest.main()
